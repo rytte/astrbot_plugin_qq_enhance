@@ -7,6 +7,15 @@ repo: "https://github.com/rytte/astrbot_plugin_qq_enhance"
 support_platforms:
   - aiocqhttp
 astrbot_version: ">=4.30,<5"
+category: integration
+tags:
+  - QQ
+  - OneBot v11
+  - NapCat
+  - SnowLuma
+  - 群管理
+  - 消息增强
+  - LLM 工具
 views:
   - name: diagnostics
     target: plugin_page
