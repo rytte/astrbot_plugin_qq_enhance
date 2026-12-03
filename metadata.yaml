@@ -6,4 +6,9 @@ author: rytte
 repo: "https://github.com/rytte/astrbot_plugin_qq_enhance"
 support_platforms:
   - aiocqhttp
-astrbot_version: ">=4.27,<5"
+astrbot_version: ">=4.30,<5"
+views:
+  - name: diagnostics
+    target: plugin_page
+    title: QQ 能力增强
+    description: 查看 QQ 平台连接、能力配置与操作记录。

@@ -6,6 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import yaml
+from astrbot.api.star import Context, StarTools
+from astrbot.core.provider.register import llm_tools
+from astrbot.core.star.star_manager import PluginManager
+from astrbot.dashboard.services.plugin_page_service import PluginPageService
 
 from astrbot_plugin_qq_enhance.catalog import OPERATIONS, TOOL_OPERATIONS
 from astrbot_plugin_qq_enhance.errors import QQToolError
@@ -78,8 +83,8 @@ def test_plugin_registers_read_only_diagnostics_api(tmp_path) -> None:
 
     with (
         patch(
-            "astrbot_plugin_qq_enhance.main.get_astrbot_plugin_data_path",
-            return_value=str(tmp_path),
+            "astrbot_plugin_qq_enhance.main.StarTools.get_data_dir",
+            return_value=tmp_path,
         ),
         patch("astrbot_plugin_qq_enhance.main.QQRuntime") as runtime_factory,
     ):
@@ -92,6 +97,45 @@ def test_plugin_registers_read_only_diagnostics_api(tmp_path) -> None:
     assert handler.__self__ is plugin
     assert methods == ["GET"]
     assert "Read-only" in description
+
+
+@pytest.mark.asyncio
+async def test_astrbot_discovers_and_serves_diagnostics_view(tmp_path, monkeypatch):
+    plugin_root = Path(__file__).resolve().parents[1]
+    metadata = PluginManager._load_plugin_metadata(str(plugin_root))
+    assert metadata is not None
+    metadata.root_dir_name = plugin_root.name
+    metadata.activated = True
+    context = object.__new__(Context)
+    context.registered_web_apis = []
+    context.provider_manager = SimpleNamespace(llm_tools=llm_tools)
+    context.platform_manager = SimpleNamespace(get_insts=lambda: [])
+    context.get_all_stars = lambda: [metadata]
+    monkeypatch.setattr(StarTools, "get_data_dir", lambda _name: tmp_path)
+    service = PluginPageService(
+        SimpleNamespace(plugin_store_path=plugin_root.parent, context=context)
+    )
+    plugin = QQEnhancePlugin(context)
+    await plugin.initialize()
+    try:
+        page = await service.get_plugin_page_entry_config(
+            plugin_name=PLUGIN_NAME,
+            view_name="diagnostics",
+            jwt_secret="unit-test-dashboard-secret-for-view-discovery",
+            username="test",
+            locale="zh-CN",
+        )
+        assert page["target"] == "plugin_page"
+        assert "/views/diagnostics/" in page["content_path"]
+        entry = await service.resolve_plugin_page_file(metadata, "diagnostics", "")
+        assert entry.read_text(encoding="utf-8").count('src="./app.js"') == 1
+        [(route, handler, methods, _)] = context.registered_web_apis
+        assert (route, methods) == (f"/{PLUGIN_NAME}/diagnostics", ["GET"])
+        response = await handler()
+        assert response.status_code == 200
+        assert "capabilities" in json.loads(response.body)
+    finally:
+        await plugin.terminate()
 
 
 @pytest.mark.asyncio
@@ -117,7 +161,7 @@ async def test_diagnostics_page_api_returns_sanitized_read_only_state(
     )
     plugin.context = SimpleNamespace(
         platform_manager=SimpleNamespace(
-            platform_insts=[
+            get_insts=lambda: [
                 PagePlatform("platform-a"),
                 PagePlatform("unrelated", name="webchat"),
             ]
@@ -295,7 +339,7 @@ async def test_diagnostics_and_execution_share_provider_validation(
     plugin = object.__new__(QQEnhancePlugin)
     plugin.config = validate_config(None)
     plugin.context = SimpleNamespace(
-        platform_manager=SimpleNamespace(platform_insts=[platform]),
+        platform_manager=SimpleNamespace(get_insts=lambda: [platform]),
         get_platform_inst=lambda _platform_id: platform,
     )
     plugin.storage = SimpleNamespace(
@@ -350,7 +394,7 @@ async def test_diagnostics_reports_capabilities_per_selected_platform(
     plugin = object.__new__(QQEnhancePlugin)
     plugin.config = validate_config({"platform": {"platform_id": platform_id}})
     plugin.context = SimpleNamespace(
-        platform_manager=SimpleNamespace(platform_insts=[first, second])
+        platform_manager=SimpleNamespace(get_insts=lambda: [first, second])
     )
     plugin.storage = SimpleNamespace(
         list_audit=AsyncMock(return_value=[]),
@@ -383,14 +427,18 @@ async def test_diagnostics_reports_capabilities_per_selected_platform(
 
 def test_diagnostics_page_assets_and_titles_exist() -> None:
     plugin_root = Path(__file__).resolve().parents[1]
-    page_root = plugin_root / "pages" / "diagnostics"
-    for filename in ("index.html", "app.js", "style.css"):
+    metadata = yaml.safe_load((plugin_root / "metadata.yaml").read_text(encoding="utf-8"))
+    view = next(view for view in metadata["views"] if view["name"] == "diagnostics")
+    assert view["target"] == "plugin_page"
+    page_root = plugin_root / "views" / view["name"]
+    for filename in ("index.html", "app.js", "style.css", "logo.png"):
         assert (page_root / filename).is_file()
+    assert "window.AstrBotPluginView" in (page_root / "app.js").read_text(encoding="utf-8")
 
     for locale in ("zh-CN", "en-US"):
         i18n_path = plugin_root / ".astrbot-plugin" / "i18n" / f"{locale}.json"
         translations = json.loads(i18n_path.read_text(encoding="utf-8"))
-        assert translations["pages"]["diagnostics"]["title"]
+        assert translations["views"]["diagnostics"]["title"]
 
 
 @pytest.mark.asyncio
@@ -404,7 +452,7 @@ async def test_diagnostics_explains_snowluma_limits_alongside_napcat():
     plugin = object.__new__(QQEnhancePlugin)
     plugin.config = validate_config(None)
     plugin.context = SimpleNamespace(
-        platform_manager=SimpleNamespace(platform_insts=[first, second])
+        platform_manager=SimpleNamespace(get_insts=lambda: [first, second])
     )
     plugin.storage = SimpleNamespace(
         list_audit=AsyncMock(return_value=[]),

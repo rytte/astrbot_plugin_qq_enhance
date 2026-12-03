@@ -188,7 +188,7 @@ async def make_runtime(tmp_path, config: dict | None = None):
             return_value=str(tmp_path / "astrbot-temp"),
         ),
         patch(
-            "astrbot_plugin_qq_enhance.runtime.get_astrbot_plugin_data_path",
+            "astrbot_plugin_qq_enhance.runtime.StarTools.get_data_dir",
             return_value=str(tmp_path / "plugin-data"),
         ),
     ):

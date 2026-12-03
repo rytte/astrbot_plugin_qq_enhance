@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.cron.events import CronMessageEvent
+from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.provider.entities import ProviderRequest
@@ -30,7 +31,9 @@ def platform(client, platform_id="platform-a", name="aiocqhttp"):
 async def scheduled_runtime(tmp_path):
     runtime, client, storage = await make_runtime(tmp_path)
     platforms = [platform(client)]
-    runtime.context.platform_manager = SimpleNamespace(platform_insts=platforms)
+    runtime.context.platform_manager = SimpleNamespace(
+        platform_insts=platforms, get_insts=lambda: platforms
+    )
     runtime.context.get_platform_inst = lambda platform_id: next(
         (item for item in platforms if item.meta().id == platform_id), None
     )
@@ -44,15 +47,21 @@ def cron_event(
     payload = (
         {"origin": "api"} if sender is None else {"origin": "tool", "sender_id": sender}
     )
-    event = CronMessageEvent(
+    payload["session"] = str(session)
+    runtime.context.get_db = lambda: SimpleNamespace(
+        get_cron_job=AsyncMock(return_value=SimpleNamespace(payload=payload))
+    )
+    return AgentWakeupEvent(
         context=runtime.context,
         session=session,
-        message="修改个人资料名称",
-        message_type=session.message_type,
-        extras={"cron_payload": payload, "cron_job": {"id": "test-job"}},
+        platform_meta=PlatformMetadata(
+            id=session.platform_id, name="aiocqhttp", description=""
+        ),
+        prompt="修改个人资料名称",
+        source="cron",
+        source_id="test-job",
+        role="admin" if admin else "member",
     )
-    event.role = "admin" if admin else "member"
-    return event
 
 
 async def set_profile(runtime, event):
@@ -94,7 +103,7 @@ async def test_scheduled_profile_uses_bound_qq_without_mutating_source(
         ("get_login_info", {}),
         ("set_qq_profile", {"nickname": "定时昵称"}),
     ]
-    assert event.get_platform_name() == "cron"
+    assert event.source == "cron"
     assert event.get_self_id() == "astrbot"
     assert event.get_sender_id() == original_sender
     assert event.get_group_id() == ""
@@ -358,7 +367,7 @@ async def test_scheduled_tool_selection_keeps_permission_filtering(
     assert (request.func_tool.get_tool("qq_account_manage") is not None) is admin
     assert request.func_tool.get_tool("qq_status") is not None
     assert request.func_tool.get_tool("unrelated") is not None
-    assert event.get_platform_name() == "cron"
+    assert event.source == "cron"
 
 
 @pytest.mark.asyncio

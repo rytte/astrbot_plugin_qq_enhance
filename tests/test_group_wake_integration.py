@@ -12,8 +12,8 @@ import pytest_asyncio
 from astrbot.api.message_components import Plain
 from astrbot.core.agent.message import (
     Message,
-    bind_checkpoint_messages,
-    dump_messages_with_checkpoints,
+    load_messages,
+    dump_messages,
 )
 from astrbot.core.config.default import DEFAULT_CONFIG
 from astrbot.core.pipeline.preprocess_stage.stage import PreProcessStage
@@ -21,14 +21,11 @@ from astrbot.core.pipeline.process_stage.stage import ProcessStage, StarRequestS
 from astrbot.core.pipeline.scheduler import PipelineScheduler
 from astrbot.core.pipeline.waking_check import stage as waking
 from astrbot.core.provider.entities import ProviderRequest
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.star.star import StarMetadata
 from astrbot.core.star.star_handler import StarHandlerRegistry, star_handlers_registry
 from astrbot.core.utils.session_lock import session_lock_manager
 from astrbot_plugin_qq_enhance.debounce import ARRIVAL_KEY
-from astrbot_plugin_qq_enhance.qq_debounce import DebounceWakeHook
-from test_debounce import Harness, enabled_session as enabled_session, texts, wait
+from test_debounce import Harness, texts, wait
 from test_debounce_runtime import source_message
 
 group_module = pytest.importorskip("astrbot_plugin_qq_group_enhance.main")
@@ -58,11 +55,6 @@ async def integration(monkeypatch):
         await original_wait(arrival, *args)
 
     monkeypatch.setattr(harness.plugin.debouncer, "_wait", observe_wait)
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "filter_handlers_by_session",
-        AsyncMock(side_effect=lambda event, handlers: handlers),
-    )
     monkeypatch.setattr("astrbot.core.utils.metrics.Metric.upload", AsyncMock())
     registry = StarHandlerRegistry()
     for instance, names in (
@@ -100,7 +92,12 @@ async def integration(monkeypatch):
                 metadata.handler = observe
             registry.append(metadata)
     monkeypatch.setattr(waking, "star_handlers_registry", registry)
-    ctx = SimpleNamespace(astrbot_config=config, plugin_manager=SimpleNamespace())
+    ctx = SimpleNamespace(
+        astrbot_config=config,
+        plugin_manager=SimpleNamespace(context=context),
+        db_helper=None,
+        astrbot_config_id="test",
+    )
     wake_stage = waking.WakingCheckStage()
     await wake_stage.initialize(ctx)
     process = ProcessStage()
@@ -119,18 +116,18 @@ async def integration(monkeypatch):
                 conversation=conversation,
             )
             await harness.plugin.bind_debounce_request(event, request)
-            messages = bind_checkpoint_messages(request.contexts)
+            messages = load_messages(request.contexts)
             messages.append(Message.model_validate(await request.assemble_context()))
             run_context = SimpleNamespace(messages=messages)
             await harness.plugin.snapshot_debounce_input(event, run_context)
-            harness.requests.append(deepcopy(dump_messages_with_checkpoints(messages)))
+            harness.requests.append(deepcopy(dump_messages(messages)))
             event.prepared.set()
             await event.allow_reply.wait()
             messages.append(Message(role="assistant", content="reply"))
             await harness.manager.update_conversation(
                 event.unified_msg_origin,
                 conversation.cid,
-                history=dump_messages_with_checkpoints(messages),
+                history=dump_messages(messages),
             )
         yield
 
@@ -148,8 +145,6 @@ async def integration(monkeypatch):
 
     scheduler = PipelineScheduler(ctx)
     scheduler.stages = [wake_stage, SimpleNamespace(process=prepare), process]
-    wake_hook = DebounceWakeHook(harness.plugin)
-    wake_hook.install()
 
     def start(text, message_id):
         event = source_message("10")
@@ -179,7 +174,6 @@ async def integration(monkeypatch):
             window=window,
         )
     finally:
-        wake_hook.close()
         for gate in (*gates.values(), *preprocess_gates.values()):
             gate.set()
         await harness.finish()
@@ -194,7 +188,7 @@ async def test_group_plugin_keyword_opens_inheritance_window(integration):
     second, second_task = integration.start("请帮我看看这件事", 2)
     await wait(second.prepared)
     assert second.is_at_or_wake_command
-    assert integration.preprocess_wakes["2"]
+    assert not integration.preprocess_wakes["2"]
     assert texts(integration.harness.requests[-1]) == ["小爱", "请帮我看看这件事"]
     assert first_task.cancelled()
     second.allow_reply.set()
@@ -207,7 +201,6 @@ async def test_group_plugin_keyword_opens_inheritance_window(integration):
     [
         "llm_disabled",
         "plugin_disabled",
-        "filtered_handler",
         "new_conversation",
         "expired",
     ],
@@ -218,22 +211,9 @@ async def test_early_inheritance_keeps_session_and_window_checks(
     first, _ = integration.start("小爱", 1)
     await wait(integration.window)
     if reason == "llm_disabled":
-        SessionServiceManager.should_process_llm_request.return_value = False
+        integration.harness.plugin.context.get_config = lambda **_: {"provider_settings": {"enable": False}}
     elif reason == "plugin_disabled":
-        SessionPluginManager.is_plugin_enabled_for_session.return_value = False
-    elif reason == "filtered_handler":
-
-        async def filtered(event, handlers):
-            return [
-                handler
-                for handler in handlers
-                if handler.handler_module_path
-                != type(integration.harness.plugin).__module__
-            ]
-
-        monkeypatch.setattr(
-            SessionPluginManager, "filter_handlers_by_session", filtered
-        )
+        integration.harness.plugin.context.get_config = lambda **_: {"disabled_plugins": ["astrbot_plugin_qq_enhance"]}
     elif reason == "new_conversation":
         integration.harness.manager.current_id = "new"
     else:
@@ -262,7 +242,7 @@ async def test_keyword_followup_arriving_before_window_registration_is_retained(
     gate.set()
     await wait(second.prepared)
     assert second.is_at_or_wake_command
-    assert integration.preprocess_wakes["2"]
+    assert not integration.preprocess_wakes["2"]
     assert texts(integration.harness.requests[-1]) == ["小爱", "请帮我看看这件事"]
     second.allow_reply.set()
     await second_task
@@ -279,7 +259,7 @@ async def test_followup_can_arrive_before_group_plugin_marks_keyword_wake(integr
     gate.set()
     await wait(second.prepared)
     assert second.is_at_or_wake_command
-    assert integration.preprocess_wakes["2"]
+    assert not integration.preprocess_wakes["2"]
     assert texts(integration.harness.requests[-1]) == ["小爱", "紧接着发的正文"]
     second.allow_reply.set()
     await second_task
@@ -303,8 +283,8 @@ async def test_pending_keyword_inheritance_keeps_slow_preparation_and_several_in
     assert second.get_extra(ARRIVAL_KEY).wake_source is not None
     assert third.get_extra(ARRIVAL_KEY).wake_source is not None
     await wait(integration.preprocessing)
-    assert integration.preprocess_wakes["2"]
-    assert integration.preprocess_wakes["3"]
+    assert not integration.preprocess_wakes["2"]
+    assert not integration.preprocess_wakes["3"]
     await wait(second.prepared)
     slow_gate.set()
     await wait(third.prepared)

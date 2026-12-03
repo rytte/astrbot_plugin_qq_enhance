@@ -5,7 +5,6 @@ import json
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from test_notice_context import CASES, EXTRA_CASES, payload
@@ -22,25 +21,11 @@ from astrbot_plugin_qq_enhance.runtime import validate_config
 from astrbot.core.agent.message import (
     Message,
     TextPart,
-    bind_checkpoint_messages,
-    dump_messages_with_checkpoints,
+    load_messages,
+    dump_messages,
 )
 from astrbot.core.provider.entities import ProviderRequest
-from astrbot.core.star.session_llm_manager import SessionServiceManager
 from astrbot.core.utils.session_lock import session_lock_manager
-
-
-@pytest.fixture(autouse=True)
-def enabled_session(monkeypatch):
-    monkeypatch.setattr(
-        SessionServiceManager,
-        "should_process_llm_request",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        "astrbot.core.star.session_plugin_manager.SessionPluginManager.is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
-    )
 
 
 class Event:
@@ -287,7 +272,7 @@ class Harness:
                         await self.runtime.finalize_resume(event, req)
                     if self.request_hook is not None:
                         await self.request_hook(event, req)
-                    messages = bind_checkpoint_messages(req.contexts)
+                    messages = load_messages(req.contexts)
                     if (
                         req.prompt is not None
                         or req.image_urls
@@ -313,7 +298,7 @@ class Harness:
                         await self.agent_begin_hook(event, event.runtime)
                     self.requests.append(
                         deepcopy(
-                            dump_messages_with_checkpoints(
+                            dump_messages(
                                 [
                                     message
                                     for message in messages
@@ -337,7 +322,7 @@ class Harness:
                     await self.manager.update_conversation(
                         event.unified_msg_origin,
                         conversation.cid,
-                        history=dump_messages_with_checkpoints(
+                        history=dump_messages(
                             [
                                 message
                                 for message in messages
@@ -389,14 +374,6 @@ def texts(history):
     ]
 
 
-@pytest.fixture
-def allow_context_notices(monkeypatch):
-    monkeypatch.setattr(
-        "astrbot.core.star.session_plugin_manager.SessionPluginManager.is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
-    )
-
-
 def context_notice():
     event = Event(
         "",
@@ -420,7 +397,7 @@ def context_notice():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sender", [7, 8])
 async def test_context_notice_updates_batch_before_normal_followup(
-    allow_context_notices, sender
+    sender
 ):
     harness = Harness()
     first = Event("前一条消息", 1, group=300)
@@ -454,7 +431,6 @@ async def test_context_notice_updates_batch_before_normal_followup(
 
 @pytest.mark.asyncio
 async def test_context_notice_during_preprocessing_does_not_wait_on_its_own_input(
-    allow_context_notices,
 ):
     harness = Harness()
     release = asyncio.Event()
@@ -545,7 +521,6 @@ async def test_all_context_notice_types_update_existing_debounce_batch(
 
 @pytest.mark.asyncio
 async def test_context_notice_after_two_preprocessing_inputs_has_no_circular_wait(
-    allow_context_notices,
 ):
     harness = Harness()
     release = asyncio.Event()
@@ -573,7 +548,7 @@ async def test_context_notice_after_two_preprocessing_inputs_has_no_circular_wai
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_context_notice_continues_existing_reply_only_when_debounce_enabled(
-    allow_context_notices, enabled
+    enabled
 ):
     harness = Harness({"enabled": enabled, "initial_window_seconds": 0.02})
     first = Event("当前消息", 1, group=300)
@@ -599,7 +574,6 @@ async def test_context_notice_continues_existing_reply_only_when_debounce_enable
 
 @pytest.mark.asyncio
 async def test_context_notice_received_during_cancelled_input_save_keeps_arrival_order(
-    allow_context_notices,
 ):
     harness = Harness()
     first = Event("第一条", 1, group=300)
@@ -886,7 +860,7 @@ async def test_effects_and_limits_preserve_old_reply_and_serialize_next(boundary
             arrival = first.get_extra(ARRIVAL_KEY)
             arrival.batch = [arrival] * 8
         if boundary == "sent":
-            first._has_send_oper = True
+            await harness.plugin.mark_debounce_delivery(first)
         harness.start(second)
         await wait(second.entered)
         first.allow_reply.set()
@@ -919,7 +893,7 @@ async def test_cancelled_input_survives_latest_provider_failure_and_keeps_file_e
 
 
 @pytest.mark.asyncio
-async def test_media_cleanup_ownership_moves_to_successor():
+async def test_original_event_cleans_its_own_temporary_media_after_replacement():
     harness = Harness()
     first, second = Event("图片", 1), Event("解释", 2)
     first.track_temporary_local_file("prepared-image.png")
@@ -928,11 +902,11 @@ async def test_media_cleanup_ownership_moves_to_successor():
         await wait(first.prepared)
         harness.start(second)
         await wait(second.prepared)
-        assert first.cleaned_files == []
-        assert second._temporary_local_files == ["prepared-image.png"]
+        assert first.cleaned_files == ["prepared-image.png"]
+        assert second._temporary_local_files == []
         second.allow_reply.set()
         await harness.tasks[-1]
-        assert second.cleaned_files == ["prepared-image.png"]
+        assert second.cleaned_files == []
     finally:
         await harness.finish()
 
@@ -960,7 +934,7 @@ async def test_recall_restarts_batch_and_preserves_identical_inputs_once(target)
         )
         await harness.plugin.mark_recalled_message(notice)
         assert "[QQ 平台事件|message_recall|" not in json.dumps(
-            dump_messages_with_checkpoints(second.runtime.messages), ensure_ascii=False
+            dump_messages(second.runtime.messages), ensure_ascii=False
         )
         resumed = await harness.wait_resumed()
         assert harness.tasks[1].cancelled()
@@ -1197,11 +1171,6 @@ async def test_real_agent_cancellation_and_native_follow_up_boundary(successor_k
     from astrbot.core.agent.hooks import BaseAgentRunHooks
     from astrbot.core.agent.run_context import ContextWrapper
     from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
-    from astrbot.core.pipeline.process_stage.follow_up import (
-        register_active_runner,
-        try_capture_follow_up,
-        unregister_active_runner,
-    )
     from astrbot.core.provider.entities import LLMResponse
 
     harness = Harness()
@@ -1223,7 +1192,6 @@ async def test_real_agent_cancellation_and_native_follow_up_boundary(successor_k
         else:
             ArrivalFilter().filter(event, {})
         await harness.plugin.debounce_inbound_message(event)
-        assert try_capture_follow_up(event) is None
         async with session_lock_manager.acquire_lock(event.unified_msg_origin):
             conversation = await harness.manager.get_conversation(
                 event.unified_msg_origin, "conversation"
@@ -1240,7 +1208,7 @@ async def test_real_agent_cancellation_and_native_follow_up_boundary(successor_k
 
             async def text_chat(**kwargs):
                 calls.append(
-                    deepcopy(dump_messages_with_checkpoints(kwargs["contexts"]))
+                    deepcopy(dump_messages(kwargs["contexts"]))
                 )
                 event.prepared.set()
                 try:
@@ -1252,24 +1220,22 @@ async def test_real_agent_cancellation_and_native_follow_up_boundary(successor_k
 
             runner = ToolLoopAgentRunner()
             await runner.reset(
-                provider=SimpleNamespace(provider_config={}, text_chat=text_chat),
+                provider=SimpleNamespace(
+                    provider_config={}, get_model=lambda: "test-model", text_chat=text_chat
+                ),
                 request=req,
                 run_context=ContextWrapper(context=SimpleNamespace(event=event)),
                 tool_executor=None,
                 agent_hooks=Hooks(),
                 streaming=False,
             )
-            register_active_runner(event.unified_msg_origin, runner)
-            try:
-                async for _ in runner.step_until_done(2):
-                    pass
-                await harness.manager.update_conversation(
-                    event.unified_msg_origin,
-                    "conversation",
-                    history=dump_messages_with_checkpoints(runner.run_context.messages),
-                )
-            finally:
-                unregister_active_runner(event.unified_msg_origin, runner)
+            async for _ in runner.step_until_done(2):
+                pass
+            await harness.manager.update_conversation(
+                event.unified_msg_origin,
+                "conversation",
+                history=dump_messages(runner.run_context.messages),
+            )
 
     first, second = Event("first input", 1), Event("latest input", 2)
 
@@ -1577,7 +1543,7 @@ async def test_non_llm_follow_up_does_not_cancel_active_generation(reason):
                 "provider_settings": {"wake_prefix": "."}
             }
         if reason == "session_disabled":
-            SessionServiceManager.should_process_llm_request.return_value = False
+            harness.plugin.context.get_config = lambda **_: {"provider_settings": {"enable": False}}
         second_task = harness.start(second)
         await wait(second.entered)
         first.allow_reply.set()
@@ -1768,14 +1734,14 @@ async def test_recall_does_not_replace_protected_or_unavailable_reply(boundary):
         )
         await wait(first.prepared)
         if boundary == "sent":
-            first._has_send_oper = True
+            await harness.plugin.mark_debounce_delivery(first)
         elif boundary == "budget":
             first.get_extra(ARRIVAL_KEY).buffer_bytes = 100 * 1024 * 1024
         elif boundary == "session":
-            SessionServiceManager.should_process_llm_request.return_value = False
+            harness.plugin.context.get_config = lambda **_: {"provider_settings": {"enable": False}}
         elif boundary == "runner":
             harness.plugin.context.get_config = lambda **kwargs: {
-                "provider_settings": {"agent_runner_type": "dify"}
+                "agent": {"runtime": "dify"}
             }
         elif boundary == "plugin":
             harness.plugin.context.get_config = lambda **kwargs: {
@@ -2066,9 +2032,10 @@ async def test_unloading_before_resume_is_dispatched_releases_owned_media():
         await harness.plugin.mark_recalled_message(recall_of(first))
         await wait(enqueuing)
         resumed = harness.resumed[-1]
-        assert resumed._temporary_local_files == ["prepared.png"]
+        assert first.cleaned_files == ["prepared.png"]
+        assert resumed._temporary_local_files == []
         await harness.plugin.debouncer.close()
-        assert resumed.cleaned_files == ["prepared.png"]
+        assert resumed.cleaned_files == []
         assert resumed.is_stopped()
         assert not harness.plugin.debouncer.context_jobs
         assert texts(harness.manager.history(first))[0] == "media"
@@ -2180,7 +2147,7 @@ async def test_other_context_events_obey_existing_debounce_protections(boundary)
         )
         await wait(first.prepared)
         if boundary == "sent":
-            first._has_send_oper = True
+            await harness.plugin.mark_debounce_delivery(first)
         elif boundary == "budget":
             first.get_extra(ARRIVAL_KEY).buffer_bytes = 100 * 1024 * 1024
         elif boundary == "off":

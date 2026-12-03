@@ -10,11 +10,16 @@ from typing import ClassVar
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.provider import ProviderRequest
-from astrbot.core.agent.message import dump_messages_with_checkpoints
+from astrbot.core.agent.message import dump_messages
 
 
 ARRIVAL_KEY = "_qq_enhance_debounce_arrival"
 _ARRIVAL_ORDER = count()
+REPLY_STARTED_KEY = "qq_enhance_reply_started"
+
+
+def reply_started(event):
+    return bool(event.get_extra(REPLY_STARTED_KEY, False))
 
 
 def debounce_sender(event):
@@ -183,7 +188,7 @@ class MessageDebouncer:
             or owner.finished.is_set()
             or owner.protected
             or owner.event.is_stopped()
-            or owner.event._has_send_oper
+            or reply_started(owner.event)
             or event.get_sender_id() not in owner.wake_senders
         ):
             return False
@@ -413,10 +418,6 @@ class MessageDebouncer:
 
     def _replace(self, previous, successor):
         previous.event.stop_event()
-        paths = getattr(previous.event, "_temporary_local_files", [])
-        for path in paths:
-            successor.event.track_temporary_local_file(path)
-        paths.clear()
         previous.superseded = True
         previous.task.cancel()
         scope = successor.scope
@@ -464,7 +465,7 @@ class MessageDebouncer:
         if (
             owner.finished.is_set()
             or owner.protected
-            or owner.event._has_send_oper
+            or reply_started(owner.event)
             or owner.event.is_stopped()
         ):
             return False
@@ -593,7 +594,7 @@ class MessageDebouncer:
             (arrival.messages or arrival.replayed)
             and not arrival.finished.is_set()
             and not arrival.protected
-            and not arrival.event._has_send_oper
+            and not reply_started(arrival.event)
             and not arrival.event.is_stopped()
             and "STREAMING"
             not in str(getattr(arrival.event.get_result(), "result_content_type", ""))
@@ -811,7 +812,7 @@ class MessageDebouncer:
             item.get("role") != "_checkpoint" for item in contexts[offset:]
         )
         contribution = run_context.messages[-(extra_count + 1) :]
-        arrival.messages = deepcopy(dump_messages_with_checkpoints(contribution))
+        arrival.messages = deepcopy(dump_messages(contribution))
         arrival.buffer_bytes = len(
             json.dumps(arrival.messages, ensure_ascii=False).encode("utf-8")
         )

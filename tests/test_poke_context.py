@@ -553,7 +553,7 @@ async def test_poke_verification_stays_with_its_event_across_save_paths(
     harness, persist, path, target_id
 ):
     from test_debounce import Event
-    from astrbot.core.agent.message import dump_messages_with_checkpoints
+    from astrbot.core.agent.message import dump_messages
 
     raw = {
         "post_type": "notice",
@@ -590,7 +590,7 @@ async def test_poke_verification_stays_with_its_event_across_save_paths(
             assert "：群聊（群号 300），用户 7戳了" in request_text
             assert tag in request_text
             assert '<qq_verified_components types="poke"/>' not in request_text
-            assert (tag in str(dump_messages_with_checkpoints([fact]))) is persist
+            assert (tag in str(dump_messages([fact]))) is persist
             if path == "cancelled":
                 followup = Event("再说一句", 2, group=300)
                 next_task = harness.start(followup)

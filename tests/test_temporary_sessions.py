@@ -10,7 +10,7 @@ import pytest_asyncio
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain
 from astrbot.core.agent.tool import ToolSet
-from astrbot.core.tools.message_tools import SendMessageToUserTool
+from astrbot.core.astr_agent_runtime.tools.message_tools import SendMessageToUserTool
 from astrbot_plugin_qq_enhance.debounce_runtime import ResumedMessageEvent
 from astrbot_plugin_qq_enhance.errors import QQToolError
 from astrbot_plugin_qq_enhance.main import QQEnhancePlugin
@@ -138,7 +138,9 @@ async def test_disabled_limit_allows_native_and_tools_and_keeps_notifications(se
             request = SimpleNamespace(func_tool=ToolSet([SendMessageToUserTool()]))
             sessions.wrap_tools(event, request)
             context = SimpleNamespace(
-                context=SimpleNamespace(event=event, context=sessions.context)
+                context=SimpleNamespace(
+                    event=event, context=sessions.context, send_to_user=True, _output_turn=None
+                )
             )
             await request.func_tool.tools[0].call(
                 context, messages=[{"type": "plain", "text": "你好"}]
@@ -344,7 +346,9 @@ async def test_builtin_tool_is_request_local_and_shares_native_quota(sessions):
     assert shared.tools[0] is original
     assert wrapped.parameters == original.parameters
     context = SimpleNamespace(
-        context=SimpleNamespace(event=event, context=sessions.context)
+        context=SimpleNamespace(
+            event=event, context=sessions.context, send_to_user=True, _output_turn=None
+        )
     )
     result = await wrapped.call(context, messages=[{"type": "plain", "text": "你好"}])
     assert result.startswith("Message sent to session")
@@ -359,7 +363,9 @@ async def test_builtin_send_failure_does_not_spend_reply(sessions):
     request = SimpleNamespace(func_tool=ToolSet([SendMessageToUserTool()]))
     sessions.wrap_tools(event, request)
     context = SimpleNamespace(
-        context=SimpleNamespace(event=event, context=sessions.context)
+        context=SimpleNamespace(
+            event=event, context=sessions.context, send_to_user=True, _output_turn=None
+        )
     )
     sessions.context.send_message.return_value = False
     result = await request.func_tool.tools[0].call(
@@ -461,7 +467,7 @@ async def test_repeated_debounce_resume_preserves_quota_and_transport_state(
         yield message()
 
     await asyncio.wait_for(resumed.send_streaming(stream()), 3)
-    assert resumed._has_send_oper
+    assert resumed.get_extra("qq_enhance_reply_started")
     await sessions.send_action(
         resumed,
         "send_private_msg",

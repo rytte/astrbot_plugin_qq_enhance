@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.session_lock import session_lock_manager
 from astrbot_plugin_qq_enhance.debounce import ARRIVAL_KEY, MessageDebouncer
 from astrbot_plugin_qq_enhance.debounce_runtime import AstrBotDebounceRuntime
@@ -196,11 +195,6 @@ class NoticeEvent:
 
 @pytest.fixture
 def plugin(monkeypatch):
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
-    )
     histories = {}
 
     async def get_conversation(umo, cid):
@@ -466,11 +460,9 @@ async def test_delivery_boundaries_do_not_create_or_wake_conversations(
     elif boundary == "plugin_set":
         plugin.context.get_config = lambda **kwargs: {"plugin_set": ["other"]}
     elif boundary == "plugin_disabled":
-        monkeypatch.setattr(
-            SessionPluginManager,
-            "is_plugin_enabled_for_session",
-            AsyncMock(return_value=False),
-        )
+        plugin.context.get_config = lambda **_: {
+            "disabled_plugins": ["astrbot_plugin_qq_enhance"]
+        }
     elif boundary == "ai_disabled":
         plugin.context.get_config = lambda **kwargs: {
             "provider_settings": {"enable": False}
@@ -566,16 +558,13 @@ async def test_group_wide_context_routes_once_to_each_existing_current_session(
     manager.get_curr_conversation_id.side_effect = lambda umo: (
         None if umo.endswith(":11_300") else f"current-{umo}"
     )
-    SessionPluginManager.is_plugin_enabled_for_session.side_effect = (
-        lambda umo, _plugin: not umo.endswith(":9_300")
-    )
-
     def config(**kwargs):
         umo = kwargs["umo"]
         return {
             "platform_settings": {"unique_session": True},
             "provider_settings": {"enable": not umo.endswith(":10_300")},
             "plugin_set": ["other"] if umo.endswith(":12_300") else ["*"],
+            "disabled_plugins": ["astrbot_plugin_qq_enhance"] if umo.endswith(":9_300") else [],
         }
 
     plugin.context.get_config = config

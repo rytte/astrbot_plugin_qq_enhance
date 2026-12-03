@@ -8,11 +8,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from astrbot.api import logger
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
-from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.platform.message_type import MessageType
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
+from astrbot.api.agents import Message, TextPart
+from astrbot.api.platform import MessageSession, MessageType
+from astrbot.core.agent.message import dump_messages
 from astrbot.core.utils.session_lock import session_lock_manager
+
+from .astrbot_session import llm_enabled, plugin_enabled
 
 from .debounce import ARRIVAL_KEY, Arrival, ContextInput, batch_size, debounce_sender
 from .verification import (
@@ -608,12 +609,7 @@ class NoticeContext:
 
     async def _deliver_session(self, notice, umo, arrivals, source, *, respond=True):
         config = self.plugin.context.get_config(umo=umo)
-        plugin_set = config.get("plugin_set", ["*"])
-        if (
-            plugin_set != ["*"]
-            and "astrbot_plugin_qq_enhance" not in plugin_set
-            or not config.get("provider_settings", {}).get("enable", True)
-        ):
+        if not plugin_enabled(config) or not llm_enabled(config):
             return
         barriers = tuple(
             arrival
@@ -622,10 +618,6 @@ class NoticeContext:
             and not arrival.replayed
             and not arrival.history_ready.is_set()
         )
-        if not await SessionPluginManager.is_plugin_enabled_for_session(
-            umo, "astrbot_plugin_qq_enhance"
-        ):
-            return
         cid = await self.plugin.context.conversation_manager.get_curr_conversation_id(
             umo
         )
@@ -742,7 +734,7 @@ class NoticeContext:
                 item.expected_count = count + 1
             message = self._input_message(item)
             run_context.messages.append(message)
-            arrival.messages.extend(dump_messages_with_checkpoints([message]))
+            arrival.messages.extend(dump_messages([message]))
             arrival.seen_context.add(item.key)
             item.included = True
 
@@ -890,7 +882,7 @@ class NoticeContext:
                         delivery.cid,
                         history=[
                             *history,
-                            *dump_messages_with_checkpoints(
+                            *dump_messages(
                                 [self._input_message(delivery.item)]
                             ),
                         ],
