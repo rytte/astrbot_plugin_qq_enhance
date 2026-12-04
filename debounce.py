@@ -19,7 +19,11 @@ REPLY_STARTED_KEY = "qq_enhance_reply_started"
 
 
 def reply_started(event):
-    return bool(event.get_extra(REPLY_STARTED_KEY, False))
+    # Direct event.send() bypasses result hooks but still sets Core's sent state.
+    return bool(
+        event.get_extra(REPLY_STARTED_KEY, False)
+        or getattr(event, "_has_send_oper", False)
+    )
 
 
 def debounce_sender(event):
@@ -67,6 +71,7 @@ class Arrival:
     batch: list[Arrival] = field(default_factory=list)
     protected: bool = False
     persisted: bool = False
+    history_managed_by_runtime: bool = False
     superseded: bool = False
     persistence: asyncio.Task | None = None
     buffer_bytes: int = 0
@@ -784,6 +789,12 @@ class MessageDebouncer:
             arrival.protected = True
             arrival.ready.set()
             return
+        session = getattr(getattr(run_context, "context", None), "agent_session", None)
+        arrival.history_managed_by_runtime = (
+            getattr(session, "runtime", None) == "astrbot"
+            and session.session_id == request.conversation.cid
+            and getattr(request.conversation, "revision", None) is not None
+        )
         arrival.seen_context = {
             item.key
             for item in arrival.context_inputs

@@ -174,6 +174,11 @@ class AstrBotDebounceRuntime:
             history = json.loads(conversation.history or "[]")
             if not isinstance(history, list):
                 raise ValueError("Conversation history must be a list")
+            if arrival.history_managed_by_runtime:
+                # Native 4.30 sessions commit input before on_agent_begin and
+                # settle hook edits before releasing the pipeline. NoticeContext
+                # independently verifies injected facts after history_ready.
+                return
             await manager.update_conversation(
                 umo,
                 arrival.conversation_id,
