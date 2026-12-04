@@ -76,7 +76,7 @@
 
 | 项目 | 要求 |
 | --- | --- |
-| AstrBot | `>=4.27,<5` |
+| AstrBot | `>=4.30,<5` |
 | 平台适配器 | `aiocqhttp` |
 | QQ 协议端 | NapCat `>=4.18.19` 或 SnowLuma `>=1.14.22`，使用 OneBot v11 |
 | 模型 | 在 AstrBot 中配置支持工具调用的模型，并为目标会话启用模型对话 |
@@ -93,7 +93,7 @@
 * 本插件开发与测试环境如下
 
   * Windows11
-  * AstrBot 4.27.4
+  * AstrBot 4.30.2
   * NapCat 4.18.19 / SnowLuma 1.14.22
   * NTQQ 9.9.28-46928
 

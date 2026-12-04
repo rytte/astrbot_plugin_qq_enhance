@@ -18,7 +18,7 @@ from astrbot.core.agent.message import (
     ImageURLPart,
     Message,
     TextPart,
-    dump_messages_with_checkpoints,
+    dump_messages,
 )
 from astrbot.core.pipeline import context_utils
 from astrbot.core.star.star import star_map
@@ -42,7 +42,7 @@ from astrbot_plugin_qq_enhance.debounce_runtime import (
 )
 from astrbot_plugin_qq_enhance.main import QQEnhancePlugin
 from astrbot_plugin_qq_enhance.runtime import validate_config
-from test_debounce import Event, Harness, enabled_session as enabled_session, wait
+from test_debounce import Event, Harness, wait
 from test_group_component_context import adapter as adapter, core as core, make_event
 from test_image_semantics import make_image
 
@@ -168,7 +168,7 @@ async def test_separate_labels_share_ids_for_multiple_and_quoted_images(
     assert all(
         part.image_url.id for part in current.content if isinstance(part, ImageURLPart)
     )
-    assert "data:image" in str(dump_messages_with_checkpoints([current]))
+    assert "data:image" in str(dump_messages([current]))
 
 
 @pytest.mark.asyncio

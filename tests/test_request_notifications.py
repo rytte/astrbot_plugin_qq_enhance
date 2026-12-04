@@ -117,21 +117,9 @@ async def test_capture_does_not_notify_for_duplicate_or_other_platform() -> None
 
 @pytest.fixture
 def notification_plugin(monkeypatch):
-    from astrbot.core.star.session_llm_manager import SessionServiceManager
-    from astrbot.core.star.session_plugin_manager import SessionPluginManager
     from astrbot.core.utils.metrics import Metric
 
     monkeypatch.setattr(Metric, "upload", AsyncMock())
-    monkeypatch.setattr(
-        SessionServiceManager,
-        "should_process_llm_request",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
-    )
     queue = asyncio.Queue()
     platform = SimpleNamespace(
         meta=lambda: PlatformMetadata(
@@ -379,7 +367,7 @@ async def test_confirmation_reports_known_facts_when_generation_cannot_start(
         }
     elif reason == "external_runner":
         plugin.context.get_config = lambda **kwargs: {
-            "agent_runner": {"runner_type": "dify"}
+            "agent": {"runtime": "dify"}
         }
     else:
         plugin.context.get_event_queue = lambda: SimpleNamespace(
@@ -486,7 +474,7 @@ async def test_notification_send_failure_is_explicit(notification_plugin):
 async def test_notification_tools_keep_schema_but_cannot_execute(
     notification_plugin, tool_kind, notification_kind
 ):
-    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 
     event = await (
         queue_notification(notification_plugin)
@@ -583,7 +571,7 @@ async def test_ordinary_request_is_unchanged(notification_plugin):
 async def test_each_request_notification_uses_its_own_tool_policy(
     notification_plugin, request_type, sub_type, kind, restricted
 ):
-    from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
+    from astrbot.core.astr_agent_runtime.tool_executor import FunctionToolExecutor
 
     notification_plugin.config["notice_events"]["tool_restricted_events"] = (
         [kind] if restricted else ["notify/poke"]
@@ -688,12 +676,11 @@ async def test_notification_unavailable_does_not_use_legacy_fallback(
     elif reason == "missing_platform":
         plugin.context.get_platform_inst = lambda _platform_id: None
     elif reason == "session_disabled":
-        from astrbot.core.star.session_plugin_manager import SessionPluginManager
 
-        SessionPluginManager.is_plugin_enabled_for_session.return_value = False
+        plugin.context.get_config = lambda **_: {"disabled_plugins": ["astrbot_plugin_qq_enhance"]}
     else:
         plugin.context.get_config = lambda **_kwargs: {
-            "agent_runner": {"runner_type": "dify"}
+            "agent": {"runtime": "dify"}
         }
     with pytest.raises(asyncio.QueueEmpty):
         await queue_notification(plugin)
@@ -724,13 +711,13 @@ async def test_multiple_recipients_and_provider_wake_prefix(notification_plugin)
 async def test_native_pipeline_loads_latest_history_under_session_lock(
     notification_plugin, monkeypatch, tmp_path, notification_kind
 ):
+    from astrbot.api.agents import AgentPermissions, PlainOutput, TurnStatus
     from astrbot.api.star import Context
-    from astrbot.core import astr_main_agent
-    from astrbot.core.agent.message import Message
-    from astrbot.core.pipeline.process_stage.method.agent_sub_stages import internal
+    from astrbot.core.astr_agent_runtime.main_agent import MainAgentBuildConfig, builder
+    from astrbot.core.astr_agent_runtime.main_session import MainAgentInput, MainAgentSession
+    from astrbot.core.astr_agent_runtime.runtime import AstrAgentRuntime
     from astrbot.core.provider import Provider
     from astrbot.core.provider.entities import LLMResponse
-    from astrbot.core.star.star_handler import EventType
     from astrbot.core.utils.session_lock import session_lock_manager
 
     plugin = notification_plugin
@@ -754,20 +741,27 @@ async def test_native_pipeline_loads_latest_history_under_session_lock(
     )
     manager = context.conversation_manager
     manager.get_curr_conversation_id = AsyncMock(return_value=conversation.cid)
-    manager.get_conversation = AsyncMock(return_value=conversation)
+    async def read_for_execution(cid):
+        assert cid == conversation.cid
+        return SimpleNamespace(content=json.loads(conversation.history)), None
+
+    read_history = AsyncMock(side_effect=read_for_execution)
+    manager.db = SimpleNamespace(
+        conversation_store=SimpleNamespace(read_for_execution=read_history)
+    )
+    manager.to_legacy_conversation = lambda _: conversation
     context.persona_manager = SimpleNamespace(
         resolve_selected_persona=AsyncMock(
             return_value=(
                 "persona-a",
                 {"prompt": "原有管理员会话人格", "tools": []},
-                None,
                 False,
             ),
         )
     )
-    context.subagent_orchestrator = None
+    tool = FunctionTool(name="test", description="", parameters={"type": "object"})
     context.get_llm_tool_manager = lambda: SimpleNamespace(
-        get_builtin_tool=lambda tool_type: tool_type()
+        get_registered_tools=lambda: [tool]
     )
     provider = MagicMock(spec=Provider)
     provider.provider_config = {
@@ -777,95 +771,46 @@ async def test_native_pipeline_loads_latest_history_under_session_lock(
     }
     provider.get_model.return_value = "test-model"
     context.get_using_provider_async = AsyncMock(return_value=provider)
-    monkeypatch.setattr(
-        astr_main_agent.SkillManager, "list_skills", lambda *args, **kwargs: []
-    )
-    monkeypatch.setattr(
-        astr_main_agent, "_get_workspace_path_for_umo", AsyncMock(return_value=tmp_path)
-    )
-    monkeypatch.setattr(
-        astr_main_agent, "retrieve_knowledge_base", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(builder.persona.SkillManager, "list_skills", lambda *a, **kw: [])
+    monkeypatch.setattr(builder.workspace, "resolve_workspace_path", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(builder.knowledge_base, "apply_knowledge_base", AsyncMock())
+    monkeypatch.setattr("astrbot.core.utils.metrics.Metric.upload", AsyncMock())
     response = LLMResponse(role="assistant", completion_text="有位朋友想加入，看看吗？")
-    runners = []
+    provider.text_chat = AsyncMock(return_value=response)
+    requests = []
 
-    class Runner:
-        async def reset(self, **kwargs):
-            self.provider = kwargs["provider"]
-            self.run_context = kwargs["run_context"]
-            self.request = kwargs["request"]
-            self.stats = SimpleNamespace(to_dict=lambda: {})
-            self.messages = [Message(role="system", content=self.request.system_prompt)]
-            self.messages.extend(
-                Message(**message) for message in self.request.contexts
-            )
-            self.messages.append(Message(role="user", content=self.request.prompt))
-            self.run_context.messages = self.messages
-            self.request_stop = MagicMock()
-            runners.append(self)
-
-        def get_final_llm_resp(self):
-            return response
-
-        def get_history(self):
-            return self.messages
-
-        def was_aborted(self):
-            return False
-
-    monkeypatch.setattr(astr_main_agent, "AgentRunner", Runner)
-    waiting = asyncio.Event()
-
-    async def hooks(hook_event, event_type, *args):
-        if event_type == EventType.OnWaitingLLMRequestEvent:
-            waiting.set()
-        elif event_type == EventType.OnLLMRequestEvent:
-            await plugin.prepare_platform_notification(hook_event, args[0])
+    async def hooks(hook_event, _event_type, request, **_kwargs):
+        await plugin.prepare_platform_notification(hook_event, request)
+        requests.append(request)
         return hook_event.is_stopped()
 
-    async def run_agent(runner, *args, **kwargs):
-        runner.messages.append(
-            Message(role="assistant", content=response.completion_text)
-        )
-        await runner.run_context.context.event.send(
-            MessageChain().message(response.completion_text)
-        )
-        yield None
-
-    monkeypatch.setattr(internal, "call_event_hook", hooks)
-    monkeypatch.setattr(internal, "run_agent", run_agent)
-    monkeypatch.setattr(internal, "_record_internal_agent_stats", AsyncMock())
-    monkeypatch.setattr(internal.Metric, "upload", AsyncMock())
-    stage = internal.InternalAgentSubStage()
-    stage.ctx = SimpleNamespace(plugin_manager=SimpleNamespace(context=context))
-    stage.conv_manager = manager
-    stage.main_agent_cfg = astr_main_agent.MainAgentBuildConfig(
+    monkeypatch.setattr(builder, "call_event_hook", hooks)
+    config = MainAgentBuildConfig(
         tool_call_timeout=5,
         computer_use_runtime="none",
         add_cron_tools=False,
+        call_request_hook=True,
+        streaming_response=False,
         provider_settings={"computer_use_runtime": "none"},
     )
-    stage.streaming_response = False
-    stage.unsupported_streaming_strategy = "turn_off"
-    stage.max_step = 3
-    stage.show_tool_use = False
-    stage.show_tool_call_result = False
-    stage.show_reasoning = False
-    stage.buffer_intermediate_messages = False
-
-    async def process():
-        async for _result in stage.process(event, ""):
-            pass
+    session = MainAgentSession(
+        AstrAgentRuntime(context, agent_configs=None, subagents=None),
+        conversation.cid,
+        event.unified_msg_origin,
+    )
 
     async with session_lock_manager.acquire_lock(event.unified_msg_origin):
-        task = asyncio.create_task(process())
-        await asyncio.wait_for(waiting.wait(), 3)
-        manager.get_conversation.assert_not_awaited()
+        turn = await session.run_turn(
+            MainAgentInput(event, AgentPermissions.from_event(event), build_config=config)
+        )
+        await asyncio.sleep(0)
+        read_history.assert_not_awaited()
         prefix.append({"role": "user", "content": "通知排队期间刚刚保存的消息"})
         conversation.history = json.dumps(prefix)
-    await asyncio.wait_for(task, 5)
-    assert len(runners) == 1
-    request = runners[0].request
+    result = await asyncio.wait_for(turn.result(), 5)
+    assert result.status == TurnStatus.COMPLETED, result.error
+    assert any(isinstance(part, PlainOutput) and part.text == response.completion_text for part in result.content)
+    [request] = requests
     assert request.contexts == prefix
     assert "原有管理员会话人格" in request.system_prompt
     assert "QQ Request Notification" not in request.system_prompt
@@ -879,32 +824,26 @@ async def test_native_pipeline_loads_latest_history_under_session_lock(
     manager.update_conversation.assert_awaited_once()
     assert manager.update_conversation.await_args.kwargs["history"] == prefix + [
         {"role": "user", "content": event.message_str},
-        {"role": "assistant", "content": response.completion_text},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": response.completion_text}],
+        },
     ]
-    context.send_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_notification_cannot_be_captured_as_administrator_follow_up(
-    notification_plugin, monkeypatch
+    notification_plugin,
 ):
-    from astrbot.core.pipeline.process_stage import follow_up
+    from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 
     event = await queue_notification(notification_plugin)
-    follow = MagicMock()
-    runner = SimpleNamespace(
-        run_context=SimpleNamespace(
-            context=SimpleNamespace(
-                event=SimpleNamespace(get_sender_id=lambda: "10001")
-            )
-        ),
-        follow_up=follow,
-    )
-    monkeypatch.setitem(
-        follow_up._ACTIVE_AGENT_RUNNERS, event.unified_msg_origin, runner
-    )
-    assert follow_up.try_capture_follow_up(event) is None
-    follow.assert_not_called()
+    # Native wakeup events bypass the ordinary follow-up path.
+    assert isinstance(event, AgentWakeupEvent)
+    assert event.source == "plugin"
+    assert event.session.session_id == "10001"
+    assert event.get_sender_id() != "10001"
+    assert not event.is_admin()
 
 
 @pytest.mark.asyncio

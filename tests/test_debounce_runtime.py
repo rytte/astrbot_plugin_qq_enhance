@@ -15,8 +15,6 @@ from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.session_lock import session_lock_manager
 from astrbot_plugin_qq_enhance.debounce import ARRIVAL_KEY, Arrival, MessageDebouncer
 from astrbot_plugin_qq_enhance.debounce_runtime import AstrBotDebounceRuntime
@@ -50,16 +48,6 @@ def source_message(group=""):
 
 @pytest.fixture
 def continuation(monkeypatch):
-    monkeypatch.setattr(
-        SessionServiceManager,
-        "should_process_llm_request",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
-    )
     monkeypatch.setattr("astrbot.core.utils.metrics.Metric.upload", AsyncMock())
     conversation = SimpleNamespace(
         cid="bound",
@@ -135,7 +123,7 @@ async def test_resume_cannot_gain_reply_authority_when_destination_unavailable(
 ):
     runtime, debouncer, event, _, _ = continuation
     if reason == "session_plugin":
-        SessionPluginManager.is_plugin_enabled_for_session.return_value = False
+        runtime.context.get_config = lambda **_: {"disabled_plugins": ["astrbot_plugin_qq_enhance"]}
     elif reason == "plugin_set":
         runtime.context.get_config = lambda **kwargs: {"plugin_set": ["other"]}
     elif reason == "changed":
@@ -163,7 +151,17 @@ async def test_native_pipeline_skipping_plugin_releases_unclaimed_resume(continu
         async def process(self, incoming):
             incoming.plugins_name = ["another_plugin"]
 
-    scheduler = PipelineScheduler(SimpleNamespace())
+    scheduler = PipelineScheduler(
+        SimpleNamespace(
+            plugin_manager=SimpleNamespace(
+                context=SimpleNamespace(
+                    astrbot_config_mgr=SimpleNamespace(
+                        _create_message_config=lambda _umo: ({}, frozenset())
+                    )
+                )
+            )
+        )
+    )
     scheduler.stages = [FilteredStage()]
     await scheduler.execute(event)
     assert arrival.task is None
@@ -182,8 +180,9 @@ async def test_native_agent_build_and_reset_resume_saved_history_without_duplica
     core,
     with_group_context,
 ):
-    from astrbot.core import astr_main_agent
-    from astrbot.core.agent.message import dump_messages_with_checkpoints
+    from astrbot.core.astr_agent_runtime import main_agent
+    from astrbot.core.astr_agent_runtime.main_agent import builder
+    from astrbot.core.agent.message import dump_messages
     from astrbot.core.provider import Provider
 
     runtime, debouncer, event, source, conversation = continuation
@@ -193,14 +192,13 @@ async def test_native_agent_build_and_reset_resume_saved_history_without_duplica
             return_value=(
                 "persona",
                 {"prompt": "Original session persona", "tools": []},
-                None,
                 False,
             )
         )
     )
     context.subagent_orchestrator = None
     context.get_llm_tool_manager = lambda: SimpleNamespace(
-        get_builtin_tool=lambda tool: tool()
+        get_registered_tools=lambda: []
     )
     provider = MagicMock(spec=Provider)
     provider.provider_config = {
@@ -210,15 +208,9 @@ async def test_native_agent_build_and_reset_resume_saved_history_without_duplica
     }
     provider.get_model.return_value = "test-model"
     context.get_using_provider_async = AsyncMock(return_value=provider)
-    monkeypatch.setattr(
-        astr_main_agent.SkillManager, "list_skills", lambda *args, **kwargs: []
-    )
-    monkeypatch.setattr(
-        astr_main_agent, "_get_workspace_path_for_umo", AsyncMock(return_value=tmp_path)
-    )
-    monkeypatch.setattr(
-        astr_main_agent, "retrieve_knowledge_base", AsyncMock(return_value=None)
-    )
+    monkeypatch.setattr(builder.persona.SkillManager, "list_skills", lambda *a, **kw: [])
+    monkeypatch.setattr(builder.workspace, "resolve_workspace_path", AsyncMock(return_value=tmp_path))
+    monkeypatch.setattr(builder.knowledge_base, "apply_knowledge_base", AsyncMock())
     await runtime.prepare_resume(event)
     if with_group_context:
         earlier = source_message(source.get_group_id())
@@ -228,32 +220,32 @@ async def test_native_agent_build_and_reset_resume_saved_history_without_duplica
         for message in (earlier, event):
             async for _ in core.on_message(message):
                 pass
+    request = event.request_llm(prompt=event.message_str, conversation=conversation)
+    async def on_request(hook_event, hook_kind, decorated_request, **_kwargs):
+        prefix.append({"role": "user", "content": "another fact saved before acquiring lock"})
+        conversation.history = json.dumps(prefix)
+        if with_group_context:
+            await core.decorate_llm_req(hook_event, decorated_request)
+        await runtime.finalize_resume(hook_event, decorated_request)
+        return hook_event.is_stopped()
+
+    prefix = json.loads(conversation.history)
+    monkeypatch.setattr(builder, "call_event_hook", on_request)
     async with session_lock_manager.acquire_lock(event.unified_msg_origin):
-        built = await astr_main_agent.build_main_agent(
+        built = await main_agent.build_main_agent(
             event=event,
             plugin_context=context,
-            config=astr_main_agent.MainAgentBuildConfig(
+            req=request,
+            config=main_agent.MainAgentBuildConfig(
                 tool_call_timeout=5,
                 computer_use_runtime="none",
                 add_cron_tools=False,
+                call_request_hook=True,
                 provider_settings={"computer_use_runtime": "none"},
             ),
-            apply_reset=False,
         )
         assert built is not None
-        try:
-            prefix = json.loads(conversation.history)
-            prefix.append(
-                {"role": "user", "content": "another fact saved before acquiring lock"}
-            )
-            conversation.history = json.dumps(prefix)
-            if with_group_context:
-                await core.decorate_llm_req(event, built.provider_request)
-            await runtime.finalize_resume(event, built.provider_request)
-            await built.reset_coro
-        finally:
-            built.reset_coro.close()
-    messages = dump_messages_with_checkpoints(built.agent_runner.run_context.messages)
+    messages = dump_messages(built.agent_runner.run_context.messages)
     assert "Original session persona" in messages[0]["content"]
     assert messages[1 : len(prefix) + 1] == prefix
     if with_group_context:

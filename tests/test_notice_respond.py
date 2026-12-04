@@ -20,8 +20,6 @@ from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.provider.entities import ProviderRequest
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot_plugin_qq_enhance.debounce_runtime import AstrBotDebounceRuntime
 from astrbot_plugin_qq_enhance.notice_context import DEFAULT_NOTICE_POLICIES
 from astrbot_plugin_qq_enhance.request_notification import (
@@ -33,16 +31,6 @@ from astrbot_plugin_qq_enhance.runtime import validate_config
 
 @pytest.fixture
 def harness(monkeypatch):
-    monkeypatch.setattr(
-        SessionServiceManager,
-        "should_process_llm_request",
-        AsyncMock(return_value=True),
-    )
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "is_plugin_enabled_for_session",
-        AsyncMock(return_value=True),
-    )
     monkeypatch.setattr("astrbot.core.utils.metrics.Metric.upload", AsyncMock())
     harness = Harness()
     harness.plugin.config["notice_events"]["group_card"]["mode"] = "respond"
@@ -276,10 +264,10 @@ async def test_respond_does_not_wake_unavailable_destination(harness, reason):
                 "provider_settings": {"enable": False}
             }
         elif reason == "plugin_disabled":
-            SessionPluginManager.is_plugin_enabled_for_session.return_value = False
+            harness.plugin.context.get_config = lambda **_: {"disabled_plugins": ["astrbot_plugin_qq_enhance"]}
         elif reason == "remote_runner":
             harness.plugin.context.get_config = lambda **_: {
-                "provider_settings": {"agent_runner_type": "dify"}
+                "agent": {"runtime": "dify"}
             }
         await harness.plugin.capture_notice_context(context_notice())
         await drain_responses(harness)
@@ -580,8 +568,9 @@ async def test_native_agent_build_preserves_persona_and_saved_event_without_dupl
     harness, monkeypatch, tmp_path, core, with_group_context
 ):
     from astrbot.api.star import Context
-    from astrbot.core import astr_main_agent
-    from astrbot.core.agent.message import dump_messages_with_checkpoints
+    from astrbot.core.agent.message import dump_messages
+    from astrbot.core.astr_agent_runtime import main_agent
+    from astrbot.core.astr_agent_runtime.main_agent import builder
     from astrbot.core.provider import Provider
 
     try:
@@ -605,14 +594,13 @@ async def test_native_agent_build_preserves_persona_and_saved_event_without_dupl
                 return_value=(
                     "persona",
                     {"prompt": "当前会话人格", "tools": []},
-                    None,
                     False,
                 )
             )
         )
         context.subagent_orchestrator = None
         context.get_llm_tool_manager = lambda: SimpleNamespace(
-            get_builtin_tool=lambda tool: tool()
+            get_registered_tools=lambda: []
         )
         provider = MagicMock(spec=Provider)
         provider.provider_config = {
@@ -623,47 +611,43 @@ async def test_native_agent_build_preserves_persona_and_saved_event_without_dupl
         provider.get_model.return_value = "test-model"
         context.get_using_provider_async = AsyncMock(return_value=provider)
         monkeypatch.setattr(
-            astr_main_agent.SkillManager, "list_skills", lambda *args, **kwargs: []
+            builder.persona.SkillManager, "list_skills", lambda *args, **kwargs: []
         )
         monkeypatch.setattr(
-            astr_main_agent,
-            "_get_workspace_path_for_umo",
+            builder.workspace,
+            "resolve_workspace_path",
             AsyncMock(return_value=tmp_path),
         )
         monkeypatch.setattr(
-            astr_main_agent, "retrieve_knowledge_base", AsyncMock(return_value=None)
+            builder.knowledge_base, "apply_knowledge_base", AsyncMock()
         )
-        built = await astr_main_agent.build_main_agent(
-            event=event,
-            plugin_context=context,
-            config=astr_main_agent.MainAgentBuildConfig(
-                tool_call_timeout=5,
-                computer_use_runtime="none",
-                add_cron_tools=False,
-                provider_settings={"computer_use_runtime": "none"},
-            ),
-            apply_reset=False,
-        )
-        assert built is not None
-        try:
+        async def on_request(hook_event, hook_kind, request, **_kwargs):
             if with_group_context:
-                await core.decorate_llm_req(event, built.provider_request)
-                built.provider_request.extra_user_content_parts.extend(
+                await core.decorate_llm_req(hook_event, request)
+                request.extra_user_content_parts.extend(
                     [
                         TextPart(text="其他插件补充"),
                         TextPart(text="仅本轮补充").mark_as_temp(),
                     ]
                 )
-            await harness.plugin.add_verified_component_signal(
-                event, built.provider_request
-            )
-            await harness.plugin.prepare_platform_notification(
-                event, built.provider_request
-            )
-            assert not event.is_stopped()
-            await built.reset_coro
-        finally:
-            built.reset_coro.close()
+            await harness.plugin.add_verified_component_signal(hook_event, request)
+            await harness.plugin.prepare_platform_notification(hook_event, request)
+            return hook_event.is_stopped()
+
+        monkeypatch.setattr(builder, "call_event_hook", on_request)
+        built = await main_agent.build_main_agent(
+            event=event,
+            plugin_context=context,
+            req=event.request_llm(prompt=event.message_str, conversation=conversation),
+            config=main_agent.MainAgentBuildConfig(
+                tool_call_timeout=5,
+                computer_use_runtime="none",
+                add_cron_tools=False,
+                call_request_hook=True,
+                provider_settings={"computer_use_runtime": "none"},
+            ),
+        )
+        assert built is not None
         from astrbot_plugin_qq_enhance.qq_debounce import ArrivalFilter
 
         ArrivalFilter().filter(event, {})
@@ -673,7 +657,7 @@ async def test_native_agent_build_preserves_persona_and_saved_event_without_dupl
             event, built.agent_runner.run_context
         )
         runtime_messages = built.agent_runner.run_context.messages
-        messages = dump_messages_with_checkpoints(runtime_messages)
+        messages = dump_messages(runtime_messages)
         assert "当前会话人格" in messages[0]["content"]
         assert len(messages[1:]) == (2 if with_group_context else 1)
         event_inputs = [

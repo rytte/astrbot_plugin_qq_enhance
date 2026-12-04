@@ -53,7 +53,7 @@ async def reader(tmp_path, monkeypatch):
         runtime_module, "get_astrbot_temp_path", lambda: str(tmp_path / "temp")
     )
     monkeypatch.setattr(
-        runtime_module, "get_astrbot_plugin_data_path", lambda: str(tmp_path / "data")
+        runtime_module.StarTools, "get_data_dir", lambda _name: tmp_path / "data"
     )
     storage = SimpleNamespace(add_audit=AsyncMock(), add_media_ref=AsyncMock())
     instance = WebReader(QQRuntime(SimpleNamespace(), validate_config(None), storage))

@@ -1,4 +1,4 @@
-const bridge = window.AstrBotPluginPage;
+const bridge = window.AstrBotPluginView;
 const categoryLabels = {
   status: "状态",
   account: "账号",
@@ -297,6 +297,10 @@ async function loadDiagnostics() {
   button.textContent = "加载中";
   notice.hidden = true;
   try {
+    if (!bridge) {
+      throw new Error("AstrBot 未初始化插件视图");
+    }
+    await bridge.ready();
     const data = await bridge.apiGet("diagnostics");
     capabilities = data.capabilities;
     renderSummary(data);
@@ -325,5 +329,4 @@ document.getElementById("capability-search").addEventListener("input", renderCap
 document.getElementById("category-filter").addEventListener("change", renderCapabilities);
 document.getElementById("status-filter").addEventListener("change", renderCapabilities);
 
-await bridge.ready();
 await loadDiagnostics();

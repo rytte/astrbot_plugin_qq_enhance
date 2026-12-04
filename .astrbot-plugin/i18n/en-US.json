@@ -1,5 +1,5 @@
 {
-  "pages": {
+  "views": {
     "diagnostics": {
       "title": "QQ Enhance",
       "description": "View QQ platform connections, capability settings, and operation history."

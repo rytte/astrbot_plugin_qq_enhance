@@ -21,7 +21,6 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_platform_adapter import (
 from astrbot.core.star.star import StarMetadata
 from astrbot.core.star.star_handler import StarHandlerRegistry, star_handlers_registry
 from astrbot_plugin_qq_enhance.main import QQEnhancePlugin
-from astrbot_plugin_qq_enhance.message_context import GroupMessageIdHook
 from astrbot_plugin_qq_enhance.runtime import validate_config
 
 
@@ -43,16 +42,6 @@ def plugin():
 
 
 @pytest.fixture
-def group_message_ids(plugin):
-    hook = GroupMessageIdHook(plugin)
-    hook.install()
-    try:
-        yield hook
-    finally:
-        hook.close()
-
-
-@pytest.fixture
 def core():
     config = {
         "provider_ltm_settings": {
@@ -68,7 +57,11 @@ def core():
         "provider_settings": {"image_caption_prompt": ""},
     }
     return Main(
-        SimpleNamespace(astrbot_config_mgr=None, get_config=lambda **_kwargs: config)
+        SimpleNamespace(
+            astrbot_config_mgr=None,
+            get_config=lambda **_kwargs: config,
+            conversation_manager=SimpleNamespace(on_current_conversation_deleted=None),
+        )
     )
 
 
@@ -324,11 +317,13 @@ async def test_disabled_semantics_do_not_add_component_history(adapter, plugin, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("semanticize", [False, True])
 async def test_message_ids_reach_group_context_and_current_input_separately(
-    adapter, plugin, core, semanticize, group_message_ids, monkeypatch
+    adapter, plugin, core, semanticize, monkeypatch
 ):
     registry = StarHandlerRegistry()
     for instance, name, plugin_name in (
         (plugin, "enrich_inbound_qq_components", "astrbot_plugin_qq_enhance"),
+        (plugin, "add_group_history_message_id", "astrbot_plugin_qq_enhance"),
+        (plugin, "clear_group_history_message_id", "astrbot_plugin_qq_enhance"),
         (core, "on_message", "astrbot"),
     ):
         module = type(instance).__module__
@@ -346,9 +341,12 @@ async def test_message_ids_reach_group_context_and_current_input_separately(
     monkeypatch.setattr(waking, "star_handlers_registry", registry)
     monkeypatch.setattr("astrbot.core.sp.get_async", AsyncMock(return_value={}))
     config = deepcopy(DEFAULT_CONFIG)
+    plugin.context = SimpleNamespace(get_config=core.context.get_config)
     context = SimpleNamespace(
         astrbot_config=config,
-        plugin_manager=SimpleNamespace(),
+        plugin_manager=SimpleNamespace(
+            context=SimpleNamespace(get_config=lambda **_: config)
+        ),
         db_helper=None,
         astrbot_config_id="test",
     )

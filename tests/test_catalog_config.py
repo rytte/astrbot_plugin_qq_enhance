@@ -194,7 +194,7 @@ def test_legacy_operation_rules_are_saved_after_migration(tmp_path) -> None:
     config = AstrBotConfig(config_path=str(config_path), schema=schema)
     with (
         patch(
-            "astrbot_plugin_qq_enhance.main.get_astrbot_plugin_data_path",
+            "astrbot_plugin_qq_enhance.main.StarTools.get_data_dir",
             return_value=str(tmp_path),
         ),
         patch("astrbot_plugin_qq_enhance.main.QQRuntime") as runtime_factory,
@@ -390,7 +390,7 @@ def test_legacy_dialogue_settings_are_saved_once_after_schema_fill(
     config = AstrBotConfig(config_path=str(config_path), schema=schema)
     with (
         patch(
-            "astrbot_plugin_qq_enhance.main.get_astrbot_plugin_data_path",
+            "astrbot_plugin_qq_enhance.main.StarTools.get_data_dir",
             return_value=str(tmp_path),
         ),
         patch("astrbot_plugin_qq_enhance.main.QQRuntime") as runtime_factory,
@@ -442,7 +442,7 @@ def test_new_dialogue_settings_survive_schema_fill_and_plugin_reload(
     config = AstrBotConfig(config_path=str(config_path), schema=schema)
     with (
         patch(
-            "astrbot_plugin_qq_enhance.main.get_astrbot_plugin_data_path",
+            "astrbot_plugin_qq_enhance.main.StarTools.get_data_dir",
             return_value=str(tmp_path),
         ),
         patch("astrbot_plugin_qq_enhance.main.QQRuntime") as runtime_factory,
@@ -867,7 +867,7 @@ def test_astrbot_cleans_obsolete_fields_before_plugin_initialization(
     context = SimpleNamespace(register_web_api=Mock())
     with (
         patch(
-            "astrbot_plugin_qq_enhance.main.get_astrbot_plugin_data_path",
+            "astrbot_plugin_qq_enhance.main.StarTools.get_data_dir",
             return_value=str(tmp_path),
         ),
         patch("astrbot_plugin_qq_enhance.main.QQRuntime") as runtime_factory,
@@ -1061,7 +1061,7 @@ def test_legacy_poke_migrates_and_explicit_policy_wins_after_schema_fill(
     config = AstrBotConfig(config_path=str(config_path), schema=schema)
     with (
         patch(
-            "astrbot_plugin_qq_enhance.main.get_astrbot_plugin_data_path",
+            "astrbot_plugin_qq_enhance.main.StarTools.get_data_dir",
             return_value=str(tmp_path),
         ),
         patch("astrbot_plugin_qq_enhance.main.QQRuntime") as runtime_factory,

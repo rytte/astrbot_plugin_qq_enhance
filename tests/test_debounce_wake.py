@@ -3,20 +3,15 @@ from __future__ import annotations
 import asyncio
 from copy import copy
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
 from astrbot.api.message_components import At, AtAll, Plain, Reply
-from astrbot.core.pipeline.waking_check.stage import WakingCheckStage
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot_plugin_qq_enhance.debounce import ARRIVAL_KEY
-from astrbot_plugin_qq_enhance.qq_debounce import ArrivalFilter, DebounceWakeHook
+from astrbot_plugin_qq_enhance.qq_debounce import ArrivalFilter
 from test_debounce import (
     Event,
     Harness,
-    enabled_session as enabled_session,
     texts,
     wait,
 )
@@ -33,50 +28,6 @@ def followup(text="补充内容", message_id=2, *, sender=7, group="10"):
     event.is_at_or_wake_command = False
     event.is_wake = False
     return event
-
-
-@pytest.mark.parametrize("another_wrapper", [False, True])
-@pytest.mark.asyncio
-async def test_early_wake_hook_unload_restores_only_its_own_wrapper(
-    monkeypatch, another_wrapper
-):
-    original = AsyncMock()
-    monkeypatch.setattr(WakingCheckStage, "process", original)
-    plugin = SimpleNamespace(inherit_debounce_wake=AsyncMock())
-    hook = DebounceWakeHook(plugin)
-    hook.install()
-    wrapped = WakingCheckStage.process
-    try:
-        hook.install()
-        assert WakingCheckStage.process is wrapped
-        if another_wrapper:
-
-            async def outer(stage, event):
-                return await wrapped(stage, event)
-
-            WakingCheckStage.process = outer
-        hook.close()
-        hook.close()
-        assert WakingCheckStage.process is (outer if another_wrapper else original)
-        # An enclosing plugin may retain the wrapper after unload; it must
-        # then forward native checks without invoking the unloaded plugin.
-        event = followup()
-        event.set_extra(
-            ARRIVAL_KEY, SimpleNamespace(wake_source=object(), wake_pending=None)
-        )
-        event.set_extra(
-            "activated_handlers",
-            [SimpleNamespace(handler=plugin.inherit_debounce_wake)],
-        )
-        stage = SimpleNamespace()
-        await WakingCheckStage.process(stage, event)
-        original.assert_awaited_once_with(stage, event)
-        plugin.inherit_debounce_wake.assert_not_awaited()
-        hook.install()
-        await WakingCheckStage.process(stage, event)
-        plugin.inherit_debounce_wake.assert_awaited_once_with(event)
-    finally:
-        hook.close()
 
 
 async def accept(harness, event):
@@ -311,9 +262,9 @@ async def test_inheritance_retains_message_and_session_exclusions(harness, reaso
                 "provider_settings": {"wake_prefix": "."}
             }
         elif reason == "llm_disabled":
-            SessionServiceManager.should_process_llm_request.return_value = False
+            harness.plugin.context.get_config = lambda **_: {"provider_settings": {"enable": False}}
         elif reason == "plugin_disabled":
-            SessionPluginManager.is_plugin_enabled_for_session.return_value = False
+            harness.plugin.context.get_config = lambda **_: {"disabled_plugins": ["astrbot_plugin_qq_enhance"]}
         elif reason == "plugin_set":
             harness.plugin.context.get_config = lambda **kwargs: {
                 "plugin_set": ["other"]
@@ -500,20 +451,21 @@ async def test_native_waking_and_pure_at_open_a_window_without_an_empty_model_ca
         type(harness.plugin).__module__,
         StarMetadata(name="astrbot_plugin_qq_enhance"),
     )
-    monkeypatch.setattr(
-        SessionPluginManager,
-        "filter_handlers_by_session",
-        AsyncMock(side_effect=lambda event, handlers: handlers),
-    )
     stage = waking.WakingCheckStage()
+    config = {
+        "admins_id": [],
+        "wake_prefix": ["/"],
+        "platform_settings": {},
+        "plugin_set": ["*"],
+    }
     await stage.initialize(
         SimpleNamespace(
-            astrbot_config={
-                "admins_id": [],
-                "wake_prefix": ["/"],
-                "platform_settings": {},
-                "plugin_set": ["*"],
-            }
+            astrbot_config=config,
+            plugin_manager=SimpleNamespace(
+                context=SimpleNamespace(get_config=lambda **_: config)
+            ),
+            db_helper=None,
+            astrbot_config_id="test",
         )
     )
     first = source_message("10")
@@ -541,20 +493,18 @@ async def test_native_waking_and_pure_at_open_a_window_without_an_empty_model_ca
             await metadata.handler(first)
         # Exercise AstrBot's real empty-input gate; no initialized runner is needed.
         agent = InternalAgentSubStage()
-        agent.streaming_response = False
+        agent.ctx = SimpleNamespace(astrbot_config={}, agent_runtimes={"astrbot": object()})
         async for _ in agent.process(first, ""):
             pytest.fail("A pure mention must not produce a model response")
 
     task = asyncio.create_task(initial_pipeline())
     harness.tasks.append(task)
-    hook = DebounceWakeHook(harness.plugin)
-    hook.install()
     try:
         await wait(waiting)
         assert first.is_at_or_wake_command
         await stage.process(second)
         assert not second.is_stopped()
-        assert second.is_at_or_wake_command
+        assert not second.is_at_or_wake_command
         assert second.get_extra(ARRIVAL_KEY).wake_source is not None
         activated = second.get_extra("activated_handlers")
         assert activated[0].handler_name == "inherit_debounce_wake"
@@ -569,5 +519,4 @@ async def test_native_waking_and_pure_at_open_a_window_without_an_empty_model_ca
         assert second.get_extra(ARRIVAL_KEY).batch
         await task
     finally:
-        hook.close()
         await harness.finish()

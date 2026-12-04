@@ -6,12 +6,10 @@ from copy import copy, deepcopy
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import At, AtAll, Plain, Reply
-from astrbot.api.provider import ProviderRequest
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.session_lock import session_lock_manager
 
-from .debounce import ARRIVAL_KEY
+from .astrbot_session import llm_enabled, plugin_enabled, uses_local_agent
+from .debounce import ARRIVAL_KEY, REPLY_STARTED_KEY, reply_started
 
 
 class ResumedMessageEvent(AstrMessageEvent):
@@ -19,8 +17,8 @@ class ResumedMessageEvent(AstrMessageEvent):
 
     def __init__(self, source, debouncer):
         self._resume_authorized = False
+        self.resume_conversation = None
         self.transport = copy(source)
-        self.transport._temporary_local_files = []
         message = deepcopy(source.message_obj)
         message.message = [Plain("继续处理已有的待回复批次")]
         message.message_str = "继续处理已有的待回复批次"
@@ -84,7 +82,7 @@ class ResumedMessageEvent(AstrMessageEvent):
         if self.is_stopped():
             return
         await self.transport.send_streaming(generator, use_fallback=use_fallback)
-        self._has_send_oper = self.transport._has_send_oper
+        self.set_extra(REPLY_STARTED_KEY, True)
 
 
 class AstrBotDebounceRuntime:
@@ -94,17 +92,12 @@ class AstrBotDebounceRuntime:
         self.conflict_reported = False
 
     def eligible(self, event, *, require_wake=True):
-        if event.is_stopped() or event._has_send_oper or event.call_llm:
+        if event.is_stopped() or reply_started(event) or event.call_llm:
             return False
         if require_wake and not event.is_at_or_wake_command:
             return False
         cfg = self.context.get_config(umo=event.unified_msg_origin)
-        if (
-            cfg.get("provider_settings", {}).get("agent_runner_type", "local")
-            != "local"
-        ):
-            return False
-        if not cfg.get("provider_settings", {}).get("enable", True):
+        if not plugin_enabled(cfg) or not llm_enabled(cfg) or not uses_local_agent(cfg):
             return False
         if not (event.message_str or "").strip() and not event.get_messages():
             return False
@@ -154,16 +147,10 @@ class AstrBotDebounceRuntime:
         if not await self.request_allowed(event):
             return False
         cfg = self.context.get_config(umo=event.unified_msg_origin)
-        plugin_set = cfg.get("plugin_set", ["*"])
         return (
             self.config["enabled"]
-            and (plugin_set == ["*"] or "astrbot_plugin_qq_enhance" in plugin_set)
-            and await SessionPluginManager.is_plugin_enabled_for_session(
-                event.unified_msg_origin, "astrbot_plugin_qq_enhance"
-            )
-            and cfg.get("provider_settings", {}).get("enable", True)
-            and cfg.get("provider_settings", {}).get("agent_runner_type", "local")
-            == "local"
+            and plugin_enabled(cfg)
+            and uses_local_agent(cfg)
             and await self.context.conversation_manager.get_curr_conversation_id(
                 event.unified_msg_origin
             )
@@ -171,7 +158,7 @@ class AstrBotDebounceRuntime:
         )
 
     async def request_allowed(self, event):
-        return await SessionServiceManager.should_process_llm_request(event)
+        return llm_enabled(self.context.get_config(umo=event.unified_msg_origin))
 
     async def persist(self, arrival):
         if not arrival.messages:
@@ -219,13 +206,7 @@ class AstrBotDebounceRuntime:
         if conversation is None:
             event.stop_event()
             return
-        event.set_extra(
-            "provider_request",
-            ProviderRequest(
-                prompt=event.message_str,
-                conversation=conversation,
-            ),
-        )
+        event.resume_conversation = conversation
         event.authorize_resume()
 
     async def finalize_resume(self, event, request):

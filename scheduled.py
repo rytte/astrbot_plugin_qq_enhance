@@ -3,23 +3,25 @@ from __future__ import annotations
 from copy import copy
 from typing import Any
 
-from astrbot.core.cron.events import CronMessageEvent
-from astrbot.core.platform.astrbot_message import Group, MessageMember
-from astrbot.core.platform.message_type import MessageType
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.platform import Group, MessageMember, MessageType
 
 from .errors import QQToolError
 
 
-def bind_scheduled_event(event: Any, context: Any, config: dict[str, Any]) -> Any:
+class ScheduledQQEvent(AstrMessageEvent):
+    """Tool-facing QQ event for a host-triggered scheduled turn."""
+
+
+def bind_scheduled_event(
+    event: Any, context: Any, config: dict[str, Any], *, sender_id: str = ""
+) -> Any:
     """Give cron tools a QQ context without changing the shared scheduler event.
 
     A delivery session selects its exact adapter. Background jobs use the
     configured adapter or the only QQ adapter, and retain their cron history.
     The scheduler's caller role is preserved; a destination never grants it.
     """
-    if not isinstance(event, CronMessageEvent) or event.get_platform_name() != "cron":
-        return event
-
     configured_id = config["platform"]["platform_id"]
     platform_id = event.get_platform_id()
     unbound = (
@@ -34,10 +36,9 @@ def bind_scheduled_event(event: Any, context: Any, config: dict[str, Any]) -> An
         if configured_id:
             platform_id = configured_id
         else:
-            manager = getattr(context, "platform_manager", None)
             candidates = [
                 platform
-                for platform in getattr(manager, "platform_insts", ())
+                for platform in context.platform_manager.get_insts()
                 if platform.meta().name == "aiocqhttp"
             ]
             if len(candidates) != 1:
@@ -70,27 +71,27 @@ def bind_scheduled_event(event: Any, context: Any, config: dict[str, Any]) -> An
         if session.message_type == MessageType.GROUP_MESSAGE:
             group_id = peer_id
 
-    payload = event.get_extra("cron_payload", {})
-    payload = payload if isinstance(payload, dict) else {}
-    sender_id = str(payload.get("sender_id") or "")
     if not sender_id:
-        sender_id = (
-            session.session_id
-            if payload.get("origin") == "api"
-            and session.message_type == MessageType.FRIEND_MESSAGE
-            else f"cron:{session.session_id}"
-        )
-    if not event.is_admin() and (not sender_id.isdecimal() or int(sender_id) <= 0):
-        raise QQToolError("permission_denied", "无法识别定时任务创建者的 QQ 号")
+        sender_id = f"cron:{session.session_id}"
 
-    bound = copy(event)
-    bound._extras = dict(event._extras)
-    bound.platform_meta = platform.meta()
-    bound.platform = bound.platform_meta
-    bound.message_obj = copy(event.message_obj)
-    bound.message_obj.type = session.message_type
-    bound.message_obj.group = Group(group_id=group_id) if group_id else None
-    bound.message_obj.sender = MessageMember(user_id=sender_id, nickname="Scheduler")
-    # CronMessageEvent.self_id is the scheduler name, not the logged-in QQ.
-    bound.message_obj.self_id = ""
+    message = copy(event.message_obj)
+    message.type = session.message_type
+    message.group = Group(group_id=group_id) if group_id else None
+    message.sender = MessageMember(user_id=sender_id, nickname="Scheduler")
+    message.self_id = ""
+    bound = ScheduledQQEvent(
+        event.get_message_str(), message, platform.meta(), session.session_id
+    )
+    bound.session = session
+    bound.role = event.role
+    for key, value in event.get_extra().items():
+        bound.set_extra(key, value)
     return bound
+
+
+def is_scheduled_event(event):
+    return (
+        isinstance(event, ScheduledQQEvent)
+        or getattr(event, "event_kind", None) == "agent_wakeup"
+        and getattr(event, "source", None) == "cron"
+    )

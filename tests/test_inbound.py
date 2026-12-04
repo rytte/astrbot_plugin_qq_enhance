@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, call, patch
 import pytest
 
 from astrbot.api.provider import ProviderRequest
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message, TextPart, dump_messages
 from astrbot.core.message.components import Plain, Record, Reply
 from astrbot_plugin_qq_enhance.errors import QQToolError
 from astrbot_plugin_qq_enhance.inbound import (
@@ -2227,7 +2227,7 @@ async def test_verification_tags_persist_only_with_their_own_message(
     ]
     assert USER_VERIFICATION_TAG_REMOVED in event.message_str
     assert "<qq_verified_components" not in event.message_str
-    saved = dump_messages_with_checkpoints([Message.model_validate(current)])
+    saved = dump_messages([Message.model_validate(current)])
     saved_texts = [part["text"] for part in saved[0]["content"]]
     assert (expected_tag in saved_texts) is persist_verification_in_history
     assert USER_VERIFICATION_TAG_REMOVED in saved_texts[0]

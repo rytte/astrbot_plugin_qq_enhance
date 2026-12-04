@@ -22,10 +22,9 @@ import aiohttp
 
 from astrbot.api import logger
 from astrbot.api.message_components import File
-from astrbot.core.cron.events import CronMessageEvent
-from astrbot.core.platform.message_type import MessageType
+from astrbot.api.platform import MessageType
+from astrbot.api.star import StarTools
 from astrbot.core.utils.astrbot_path import (
-    get_astrbot_plugin_data_path,
     get_astrbot_temp_path,
 )
 
@@ -54,7 +53,7 @@ from .request_notification import (
     tool_session_user_id,
 )
 from .storage import Storage
-from .scheduled import bind_scheduled_event
+from .scheduled import ScheduledQQEvent, bind_scheduled_event, is_scheduled_event
 from .verification import component_spoof_protection_enabled
 
 DEFAULT_QQ_TOOL_DIALOGUE_PROMPT = """【表情包解读规则】
@@ -700,7 +699,7 @@ class QQRuntime:
         self.storage = storage
         self.temp_dir = Path(get_astrbot_temp_path()) / "qq_enhance"
         self.data_dir = (
-            Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_qq_enhance"
+            Path(StarTools.get_data_dir("astrbot_plugin_qq_enhance"))
         )
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -727,17 +726,39 @@ class QQRuntime:
 
     def resolve_tool_event(self, event: Any) -> Any:
         """Resolve a scheduler's actual QQ adapter without mutating its event."""
-        if (
-            not isinstance(event, CronMessageEvent)
-            or event.get_platform_name() != "cron"
-        ):
-            return event
-        return bind_scheduled_event(event, self.context, self.config)
+        if is_scheduled_event(event) and not isinstance(event, ScheduledQQEvent):
+            return bind_scheduled_event(event, self.context, self.config)
+        return event
 
     async def prepare_tool_event(self, event: Any) -> Any:
         """Resolve and verify the QQ account used by scheduled tool calls."""
-        event = self.resolve_tool_event(event)
-        if isinstance(event, CronMessageEvent) and not event.get_self_id():
+        if (
+            is_scheduled_event(event)
+            and not isinstance(event, ScheduledQQEvent)
+        ):
+            source_id = getattr(event, "source_id", None)
+            job = await self.context.get_db().get_cron_job(source_id) if source_id else None
+            payload = job.payload if job and isinstance(job.payload, dict) else {}
+            sender = str(payload.get("sender_id") or "")
+            if payload.get("session") != event.unified_msg_origin or not (
+                sender.isdecimal() and int(sender) > 0
+            ):
+                if not event.is_admin():
+                    raise QQToolError("permission_denied", "无法识别定时任务创建者的 QQ 号")
+                sender = ""
+                if (
+                    payload.get("origin") == "api"
+                    and payload.get("session") == event.unified_msg_origin
+                    and event.is_private_chat()
+                    and event.session.session_id.isdecimal()
+                ):
+                    sender = event.session.session_id
+            event = bind_scheduled_event(
+                event, self.context, self.config, sender_id=sender
+            )
+        else:
+            event = self.resolve_tool_event(event)
+        if isinstance(event, ScheduledQQEvent) and not event.get_self_id():
             await self.verify_platform(event)
             login = await self.call_action(
                 event, "get_login_info", {}, skip_contract=True
@@ -1640,7 +1661,7 @@ class QQRuntime:
         target_kind = spec.target_kind
         target_id = ""
         if (
-            isinstance(event, CronMessageEvent)
+            isinstance(event, ScheduledQQEvent)
             and event.session.message_type == MessageType.OTHER_MESSAGE
         ):
             target = params.get("target", {})

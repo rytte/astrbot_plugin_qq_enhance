@@ -7,21 +7,17 @@ from uuid import uuid4
 
 from mcp.types import CallToolResult, TextContent
 
+from astrbot.api import FunctionTool
 from astrbot.api.event import AstrMessageEvent, MessageChain
-from astrbot.api.message_components import At, Plain, Reply
-from astrbot.core.agent.tool import FunctionTool
-from astrbot.core.platform.astrbot_message import AstrBotMessage, Group, MessageMember
-from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.platform.message_type import MessageType
-from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
-    AiocqhttpMessageEvent,
-)
+from astrbot.api.message_components import At, Reply
+from astrbot.api.platform import Group, MessageMember, MessageSession, MessageType
+from astrbot.core.platform.agent_wakeup_event import AgentWakeupEvent
 
 from .debounce import ARRIVAL_KEY
 from .notice_context import QQNotice
 
 
-class PlatformNotificationEvent(AiocqhttpMessageEvent):
+class PlatformNotificationEvent(AgentWakeupEvent):
     """Deliver trusted platform facts through an explicitly bound conversation.
 
     Args:
@@ -40,26 +36,24 @@ class PlatformNotificationEvent(AiocqhttpMessageEvent):
     def __init__(
         self, context, platform, session, notification_id, self_id, text, group=None
     ):
-        message = AstrBotMessage()
-        message.type = session.message_type
+        super().__init__(
+            context=context,
+            session=session,
+            platform_meta=platform.meta(),
+            prompt=text,
+            source="plugin",
+            source_id=notification_id,
+        )
+        message = self.message_obj
         message.self_id = self_id
-        message.session_id = session.session_id
         message.message_id = f"{notification_id}:{session.session_id}"
         message.sender = MessageMember(user_id=notification_id, nickname="QQ 平台事件")
         message.group = deepcopy(group)
-        message.message = [Plain(text)]
-        message.message_str = text
         message.raw_message = {
             "post_type": "notice",
             "notice_type": "qq_enhance_notification",
         }
-        super().__init__(
-            text, message, platform.meta(), session.session_id, platform.get_client()
-        )
-        self.context = context
         self.reply_target: tuple[str, str, str] | None = None
-        self.is_wake = True
-        self.is_at_or_wake_command = True
 
     @AstrMessageEvent.session_id.setter
     def session_id(self, value: str) -> None:
@@ -110,7 +104,7 @@ class PlatformNotificationEvent(AiocqhttpMessageEvent):
                 component.id = self.reply_target[2]
             routed_components.append(component)
         message.chain = routed_components
-        if not await self.context.send_message(self.session, message):
+        if not await self.context_obj.send_message(self.session, message):
             raise RuntimeError("QQ 平台通知发送失败：目标平台不可用")
         await AstrMessageEvent.send(self, message)
 

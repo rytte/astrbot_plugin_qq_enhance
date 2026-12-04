@@ -8,12 +8,10 @@ from weakref import WeakValueDictionary
 
 from mcp.types import CallToolResult, TextContent
 
-from astrbot.api import logger
+from astrbot.api import FunctionTool, ToolSet, logger
 from astrbot.api.event import MessageChain
 from astrbot.api.message_components import Plain
-from astrbot.core.agent.tool import FunctionTool, ToolSet
-from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.platform.message_type import MessageType
+from astrbot.api.platform import MessageSession, MessageType
 
 from .errors import QQToolError
 from .request_notification import NoticeResponseEvent, PlatformNotificationEvent
@@ -185,12 +183,13 @@ class TemporarySessions:
 
     def bind_transport(self, event) -> None:
         """Rebind copied debounce transports without nesting quota wrappers."""
-        original_send = getattr(event, "_qq_enhance_original_send", event.send)
+        original_send = event.get_extra("qq_enhance_original_send", event.send)
         # copy.copy retains instance-bound methods. Restore the receiver so
         # streaming continuations update their own native delivery state.
         if getattr(original_send, "__self__", event) is not event:
             original_send = original_send.__func__.__get__(event, type(event))
-        event._qq_enhance_original_send = original_send
+        if event.get_extra("qq_enhance_original_send") is None:
+            event.set_extra("qq_enhance_original_send", original_send)
 
         async def send(message):
             if not any(

@@ -11,10 +11,9 @@ import pytest
 from astrbot.api.message_components import Plain, Reply
 from astrbot.api.provider import ProviderRequest
 from astrbot.builtin_stars.astrbot.group_chat_context import GroupChatContext
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import Message, TextPart, dump_messages
 from astrbot_plugin_qq_enhance.debounce_runtime import ResumedMessageEvent
 from astrbot_plugin_qq_enhance.main import MESSAGE_ID_SYSTEM_PROMPT, QQEnhancePlugin
-from astrbot_plugin_qq_enhance.message_context import GroupMessageIdHook
 from astrbot_plugin_qq_enhance.runtime import validate_config
 
 
@@ -22,6 +21,9 @@ from astrbot_plugin_qq_enhance.runtime import validate_config
 def plugin():
     plugin = object.__new__(QQEnhancePlugin)
     plugin.config = validate_config(None)
+    plugin.context = SimpleNamespace(
+        get_config=lambda **_: {"provider_ltm_settings": {"group_icl_enable": True}}
+    )
     return plugin
 
 
@@ -36,6 +38,7 @@ def make_event(message_id=123, *, group=""):
     return SimpleNamespace(
         message_str="原始正文",
         message_obj=message,
+        unified_msg_origin=f"qq:GroupMessage:{group}" if group else "qq:FriendMessage:7",
         get_messages=lambda: message.message,
         get_self_id=lambda: "99",
         get_platform_name=lambda: "aiocqhttp",
@@ -44,16 +47,6 @@ def make_event(message_id=123, *, group=""):
         get_extra=extras.get,
         set_extra=extras.__setitem__,
     )
-
-
-@pytest.fixture
-def group_message_ids(plugin):
-    hook = GroupMessageIdHook(plugin)
-    hook.install()
-    try:
-        yield hook
-    finally:
-        hook.close()
 
 
 def test_message_id_tag_config_is_above_voice_and_enabled_by_default():
@@ -101,7 +94,7 @@ async def test_message_id_stays_with_its_own_input_in_saved_history(
     assert request.system_prompt == f"已有系统提示词\n\n{MESSAGE_ID_SYSTEM_PROMPT}"
     assert request.extra_user_content_parts == [reminder, TextPart(text=tag)]
 
-    saved = dump_messages_with_checkpoints(
+    saved = dump_messages(
         [Message.model_validate(await request.assemble_context())]
     )
     assert saved[0]["content"] == [
@@ -165,7 +158,7 @@ async def test_replayed_or_absent_current_input_gets_no_new_tag(plugin):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("message_id", [123, -123])
 async def test_group_history_tags_preserve_meme_command_input(
-    plugin, group_message_ids, message_id
+    plugin, message_id
 ):
     event = make_event(message_id, group="30003")
     event.message_str = event.message_obj.message_str = "摸头"
@@ -176,9 +169,11 @@ async def test_group_history_tags_preserve_meme_command_input(
         [SimpleNamespace(handler=plugin.enrich_inbound_qq_components)],
     )
 
+    await plugin.add_group_history_message_id(event)
     history = await GroupChatContext._format_message(
         object.__new__(GroupChatContext), event, {"image_caption": False}
     )
+    await plugin.clear_group_history_message_id(event)
     request = ProviderRequest(prompt=event.message_str)
     await plugin.add_message_id_signal(event, request)
 
@@ -210,10 +205,10 @@ async def test_group_history_tags_preserve_meme_command_input(
         "notice",
         "invalid_id",
         "private",
-        "filtered_plugin",
+        "group_context_disabled",
     ],
 )
-async def test_group_history_id_tags_respect_scope(plugin, group_message_ids, reason):
+async def test_group_history_id_tags_respect_scope(plugin, reason):
     event = make_event(group="30003")
     event.set_extra(
         "activated_handlers",
@@ -232,8 +227,9 @@ async def test_group_history_id_tags_respect_scope(plugin, group_message_ids, re
     elif reason == "private":
         event.get_group_id = lambda: ""
     else:
-        event.set_extra("activated_handlers", [])
+        plugin.context.get_config = lambda **_: {}
 
+    await plugin.add_group_history_message_id(event)
     history = await GroupChatContext._format_message(
         object.__new__(GroupChatContext), event, {"image_caption": False}
     )
@@ -242,68 +238,26 @@ async def test_group_history_id_tags_respect_scope(plugin, group_message_ids, re
 
 
 @pytest.mark.asyncio
-async def test_group_history_formatting_keeps_concurrent_messages_separate(
-    plugin, group_message_ids, monkeypatch
-):
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def format_message(context, event, cfg):
-        if event.message_obj.raw_message["message_id"] == 123:
-            entered.set()
-            await release.wait()
-        return event.message_str
-
-    group_message_ids.close()
-    monkeypatch.setattr(GroupChatContext, "_format_message", format_message)
-    group_message_ids.install()
+async def test_group_history_ids_keep_concurrent_messages_separate(plugin):
     first = make_event(123, group="30003")
     second = make_event(456, group="30003")
-    for event in (first, second):
-        event.set_extra(
-            "activated_handlers",
-            [SimpleNamespace(handler=plugin.enrich_inbound_qq_components)],
-        )
-    first_task = asyncio.create_task(GroupChatContext._format_message(None, first, {}))
-    try:
-        await asyncio.wait_for(entered.wait(), 1)
-        second_history = await GroupChatContext._format_message(None, second, {})
-    finally:
-        release.set()
-        first_history = await first_task
-    assert first_history == '原始正文 <qq_message_id value="123"/>'
-    assert second_history == '原始正文 <qq_message_id value="456"/>'
+    await asyncio.gather(
+        plugin.add_group_history_message_id(first),
+        plugin.add_group_history_message_id(second),
+    )
+    assert first.get_messages()[-1].text == '<qq_message_id value="123"/>'
+    assert second.get_messages()[-1].text == '<qq_message_id value="456"/>'
+    await plugin.clear_group_history_message_id(second)
+    await plugin.clear_group_history_message_id(first)
     assert first.get_messages() == second.get_messages() == [Plain("原始正文")]
 
 
 @pytest.mark.asyncio
-async def test_group_message_id_hook_lifecycle_preserves_other_wrappers(
-    plugin, monkeypatch
-):
-    original = GroupChatContext._format_message
-    hook = GroupMessageIdHook(plugin)
-    hook.install()
-    wrapper = GroupChatContext._format_message
-    hook.install()
-    assert GroupChatContext._format_message is wrapper
-    hook.close()
-    assert GroupChatContext._format_message is original
-
-    hook.install()
-    wrapper = GroupChatContext._format_message
-
-    async def other_wrapper(context, event, cfg):
-        return await wrapper(context, event, cfg)
-
-    monkeypatch.setattr(GroupChatContext, "_format_message", other_wrapper)
-    hook.close()
-    assert GroupChatContext._format_message is other_wrapper
+async def test_group_history_id_does_not_change_a_bare_mention(plugin):
     event = make_event(group="30003")
-    event.set_extra(
-        "activated_handlers",
-        [SimpleNamespace(handler=plugin.enrich_inbound_qq_components)],
-    )
-    history = await GroupChatContext._format_message(
-        object.__new__(GroupChatContext), event, {"image_caption": False}
-    )
-    assert "qq_message_id" not in history
+    from astrbot.api.message_components import At
+
+    mention = At(qq="99")
+    event.message_obj.message = [mention]
+    await plugin.add_group_history_message_id(event)
+    assert event.get_messages() == [mention]

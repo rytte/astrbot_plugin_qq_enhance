@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import time
+from sys import maxsize
 from contextlib import suppress
 from copy import deepcopy
 from pathlib import Path
@@ -12,22 +13,18 @@ from weakref import WeakSet
 
 from mcp.types import CallToolResult, TextContent
 
-from astrbot.api import AstrBotConfig, logger
+from astrbot.api import AstrBotConfig, ToolSet, logger
+from astrbot.api.agents import TextPart
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import Plain, Record, Reply
+from astrbot.api.message_components import At, Plain, Record, Reply
+from astrbot.api.platform import MessageSession, MessageType
 from astrbot.api.provider import ProviderRequest
-from astrbot.api.star import Context, Star
+from astrbot.api.star import Context, Star, StarTools
 from astrbot.api.web import json_response
-from astrbot.core.agent.message import TextPart
-from astrbot.core.agent.tool import ToolSet
-from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.platform.message_type import MessageType
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
-from astrbot.core.utils.astrbot_path import (
-    get_astrbot_plugin_data_path,
-)
+from astrbot.core.agent.message import dump_messages
 from astrbot.core.utils.session_lock import session_lock_manager
+
+from .astrbot_session import PLUGIN_NAME, llm_enabled, plugin_enabled, uses_local_agent
 
 from .capabilities import operation_availability
 from .config_migration import migrate_installed_config
@@ -41,10 +38,9 @@ from .catalog import (
 )
 from .errors import QQToolError
 from .face_names import QQ_FACE_CATEGORIES
-from .debounce import ARRIVAL_KEY, ContextInput, MessageDebouncer
+from .debounce import ARRIVAL_KEY, REPLY_STARTED_KEY, ContextInput, MessageDebouncer
 from .debounce_runtime import AstrBotDebounceRuntime, ResumedMessageEvent
-from .message_context import GroupMessageIdHook
-from .qq_debounce import ArrivalFilter, DebounceWakeHook, find_message_arrival
+from .qq_debounce import ArrivalFilter, find_message_arrival
 from .notice_context import NoticeContext, QQNotice, format_notice_time
 from .inbound import (
     describe_inbound_event,
@@ -83,7 +79,6 @@ migrate_installed_config(Path(__file__).parent, DEFAULT_QQ_TOOL_DIALOGUE_PROMPT)
 RECALL_TRACK_TTL_SECONDS = 180
 RECALL_TRACK_MAX_ENTRIES = 1000
 RECALL_EXCERPT_MAX_CHARS = 200
-PLUGIN_NAME = "astrbot_plugin_qq_enhance"
 HANDOFF_SOURCE_MAX_CHARS = 2000
 MESSAGE_ID_SYSTEM_PROMPT = (
     'QQ 消息中的 <qq_message_id value="..."/> 标签标注所属原消息的 message_id，'
@@ -293,7 +288,7 @@ class QQEnhancePlugin(Star):
                     config_migrated = True
             if config_migrated:
                 config.save_config()
-        data_dir = Path(get_astrbot_plugin_data_path()) / "astrbot_plugin_qq_enhance"
+        data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
         self.storage = Storage(data_dir / "qq_enhance.sqlite3")
         self.runtime = QQRuntime(context, self.config, self.storage)
         self.temporary_sessions = TemporarySessions(
@@ -311,8 +306,6 @@ class QQEnhancePlugin(Star):
         self.debouncer = MessageDebouncer(
             AstrBotDebounceRuntime(context, self.config["debounce"])
         )
-        self.debounce_wake_hook = DebounceWakeHook(self)
-        self.group_message_id_hook = GroupMessageIdHook(self)
         self.notice_context = NoticeContext(self)
         context.register_web_api(
             f"/{PLUGIN_NAME}/diagnostics",
@@ -326,7 +319,7 @@ class QQEnhancePlugin(Star):
 
         await self.storage.initialize()
         for tool_name, operations in TOOL_OPERATIONS.items():
-            tool = self.context.provider_manager.llm_tools.get_func(tool_name)
+            tool = self.context.get_llm_tool_manager().get_func(tool_name)
             if tool is None:
                 raise RuntimeError(f"QQ tool registration missing: {tool_name}")
             enabled_operations = [
@@ -578,8 +571,6 @@ class QQEnhancePlugin(Star):
                 "required": ["operation", "params"],
                 "additionalProperties": False,
             }
-        self.debounce_wake_hook.install()
-        self.group_message_id_hook.install()
         self.cleanup_task = asyncio.create_task(self._cleanup_loop())
         logger.info("QQ Enhance initialized")
 
@@ -595,7 +586,7 @@ class QQEnhancePlugin(Star):
         warnings = []
         configured_platform_id = self.config["platform"]["platform_id"]
         platform_manager = getattr(self.context, "platform_manager", None)
-        platform_instances = getattr(platform_manager, "platform_insts", [])
+        platform_instances = platform_manager.get_insts() if platform_manager else ()
         platforms = []
         platform_providers = {}
         for platform in platform_instances:
@@ -1123,8 +1114,19 @@ class QQEnhancePlugin(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=1200)
     async def inherit_debounce_wake(self, event: AstrMessageEvent) -> None:
-        """Authorize early via the wake hook, with normal dispatch as fallback."""
+        """Authorize a follow-up admitted by the QQ arrival filter."""
         await self.debouncer.authorize_wake(event)
+
+    @filter.on_decorating_result(priority=20000)
+    async def mark_debounce_reply(self, event: AstrMessageEvent) -> None:
+        if (result := event.get_result()) and result.chain:
+            event.set_extra(REPLY_STARTED_KEY, True)
+            self.debouncer.protect(event)
+
+    @filter.after_message_sent(priority=20000)
+    async def mark_debounce_delivery(self, event: AstrMessageEvent) -> None:
+        event.set_extra(REPLY_STARTED_KEY, True)
+        self.debouncer.protect(event)
 
     @filter.custom_filter(ArrivalFilter, priority=-20000)
     async def debounce_inbound_message(self, event: AstrMessageEvent) -> None:
@@ -1139,6 +1141,19 @@ class QQEnhancePlugin(Star):
         self.notice_context.bind_response(event)
         await self.debouncer.capture(event)
         await self.notice_context.wait_before(event)
+
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=-20001)
+    async def request_debounce_resume(self, event: AstrMessageEvent):
+        """Submit a validated continuation through the public plugin API."""
+        if (
+            isinstance(event, ResumedMessageEvent)
+            and event.resume_conversation is not None
+            and not event.is_stopped()
+        ):
+            event.should_call_llm(True)
+            yield event.request_llm(
+                prompt=event.message_str, conversation=event.resume_conversation
+            )
 
     @filter.on_llm_request(priority=-30000)
     async def finalize_debounce_resume(self, event, request) -> None:
@@ -1183,12 +1198,10 @@ class QQEnhancePlugin(Star):
             and run_context.messages[-1].role == "user"
         ):
             source_parts = [MessageDebouncer.batch_text(event).strip()]
-            content = run_context.messages[-1].content
+            content = dump_messages([run_context.messages[-1]])[0].get("content")
             if isinstance(content, list):
                 for part in content:
-                    if getattr(part, "_no_save", False):
-                        continue
-                    part_type = getattr(part, "type", "")
+                    part_type = part.get("type")
                     if part_type == "image_url":
                         source_parts.append("[图片]")
                     elif part_type == "audio_url":
@@ -1415,6 +1428,38 @@ class QQEnhancePlugin(Star):
         ):
             return ""
         return f'<qq_message_id value="{int(message_id)}"/>'
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=maxsize)
+    async def add_group_history_message_id(self, event: AstrMessageEvent) -> None:
+        """Attach the ID before AstrBot records the group message."""
+        if not event.get_group_id():
+            return
+        tag = self._message_id_tag(event)
+        if not tag:
+            return
+        config = self.context.get_config(umo=event.unified_msg_origin)
+        if not config.get("provider_ltm_settings", {}).get("group_icl_enable"):
+            return
+        messages = event.get_messages()
+        if len(messages) == 1 and (
+            isinstance(messages[0], At) and str(messages[0].qq) == str(event.get_self_id())
+            or isinstance(messages[0], Plain)
+            and messages[0].text.strip() in config.get("wake_prefix", [])
+        ):
+            return
+        if event.get_extra("qq_enhance_group_history_id") is None:
+            part = Plain(tag)
+            event.set_extra("qq_enhance_group_history_id", part)
+            messages.append(part)
+
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=maxsize - 3)
+    async def clear_group_history_message_id(self, event: AstrMessageEvent) -> None:
+        """Remove the temporary ID after the built-in group recorder runs."""
+        part = event.get_extra("qq_enhance_group_history_id")
+        if part is not None:
+            messages = event.get_messages()
+            messages[:] = [item for item in messages if item is not part]
+            event.set_extra("qq_enhance_group_history_id", None)
 
     @filter.on_llm_request(priority=-1000)
     async def add_message_id_signal(
@@ -2316,28 +2361,13 @@ class QQEnhancePlugin(Star):
         """
 
         config = self.context.get_config(umo=event.unified_msg_origin)
-        plugin_set = config.get("plugin_set", ["*"])
-        if (
-            plugin_set != ["*"]
-            and PLUGIN_NAME not in plugin_set
-            or not await SessionPluginManager.is_plugin_enabled_for_session(
-                event.unified_msg_origin, PLUGIN_NAME
-            )
-            or not config.get("provider_settings", {}).get("enable", True)
-            or not await SessionServiceManager.should_process_llm_request(event)
-        ):
+        if not plugin_enabled(config) or not llm_enabled(config):
             logger.info(
                 "QQ 平台通知未投递：目标会话未启用插件或 AI %s",
                 event.unified_msg_origin,
             )
             return False
-        if (
-            config.get("provider_settings", {}).get(
-                "agent_runner_type",
-                config.get("agent_runner", {}).get("runner_type", "local"),
-            )
-            != "local"
-        ):
+        if not uses_local_agent(config):
             logger.error(
                 "QQ 平台通知仅支持 AstrBot 本地 Agent：%s", event.unified_msg_origin
             )
@@ -2368,9 +2398,7 @@ class QQEnhancePlugin(Star):
         if not notification and not restricted:
             return
         try:
-            if not await SessionPluginManager.is_plugin_enabled_for_session(
-                event.unified_msg_origin, PLUGIN_NAME
-            ):
+            if not plugin_enabled(self.context.get_config(umo=event.unified_msg_origin)):
                 event.stop_event()
                 return
             if isinstance(event, NoticeResponseEvent):
@@ -2886,10 +2914,6 @@ class QQEnhancePlugin(Star):
     async def terminate(self) -> None:
         """Stop cleanup without deleting persistent plugin data."""
 
-        if hasattr(self, "debounce_wake_hook"):
-            self.debounce_wake_hook.close()
-        if hasattr(self, "group_message_id_hook"):
-            self.group_message_id_hook.close()
         for event in self.notification_events:
             event.stop_event()
         self.notification_events.clear()
