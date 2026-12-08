@@ -63,52 +63,73 @@
             <p class="section-kicker">CONFIGURATION</p>
             <h2 id="config-title">有效配置摘要</h2>
           </div>
-          <span class="badge success">已通过启动校验</span>
+          <button id="settings-toggle" class="button-secondary" type="button" aria-expanded="false" aria-controls="settings-editor">编辑配置</button>
         </div>
         <dl id="config-grid" class="config-grid"></dl>
+        <div id="settings-editor" hidden>
+          <p id="settings-status" class="settings-status muted" role="status"></p>
+          <form id="settings-form" novalidate hidden>
+            <div class="settings-toolbar">
+              <label>搜索配置 <input id="settings-search" type="search" placeholder="名称、说明或配置键" /></label>
+              <div class="settings-disclosure-actions">
+                <button id="settings-expand" class="button-secondary" type="button">展开全部</button>
+                <button id="settings-collapse" class="button-secondary" type="button">收起全部</button>
+              </div>
+            </div>
+            <div id="settings-categories" class="settings-categories" role="group" aria-label="配置分类"></div>
+            <fieldset id="settings-fields" aria-label="配置项"></fieldset>
+            <p id="settings-empty" class="empty" hidden>没有符合条件的配置项</p>
+            <div class="settings-actions">
+              <button id="settings-reset" class="button-secondary" type="button">撤销修改</button>
+              <button id="settings-save" type="submit">保存并应用</button>
+            </div>
+          </form>
+          <button id="settings-retry" class="button-secondary" type="button" hidden>读取已保存配置</button>
+        </div>
       </section>
 
       <section aria-labelledby="capability-title">
-        <div class="section-heading capability-heading">
-          <div>
-            <p class="section-kicker">CAPABILITIES</p>
-            <h2 id="capability-title">插件操作能力</h2>
+        <details class="capability-disclosure">
+          <summary class="disclosure-summary capability-summary">
+            <h2 id="capability-title"><span class="section-kicker" aria-hidden="true">CAPABILITIES</span>插件操作能力</h2>
+          </summary>
+          <div class="capability-content">
+            <div class="filters capability-filters">
+              <label>
+                <span>搜索</span>
+                <input id="capability-search" type="search" placeholder="搜索功能或操作" />
+              </label>
+              <label>
+                <span>分类</span>
+                <select id="category-filter"><option value="">全部分类</option></select>
+              </label>
+              <label>
+                <span>状态</span>
+                <select id="status-filter">
+                  <option value="">全部状态</option>
+                  <option value="enabled">已启用</option>
+                  <option value="disabled">已禁用</option>
+                </select>
+              </label>
+            </div>
+            <div class="table-wrap capability-table">
+              <table>
+                <thead>
+                  <tr>
+                    <th>分类</th>
+                    <th>插件操作</th>
+                    <th>功能</th>
+                    <th>风险</th>
+                    <th>权限</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody id="capability-rows"></tbody>
+              </table>
+            </div>
+            <p id="capability-count" class="table-caption"></p>
           </div>
-          <div class="filters">
-            <label>
-              <span>搜索</span>
-              <input id="capability-search" type="search" placeholder="搜索功能或操作" />
-            </label>
-            <label>
-              <span>分类</span>
-              <select id="category-filter"><option value="">全部分类</option></select>
-            </label>
-            <label>
-              <span>状态</span>
-              <select id="status-filter">
-                <option value="">全部状态</option>
-                <option value="enabled">已启用</option>
-                <option value="disabled">已禁用</option>
-              </select>
-            </label>
-          </div>
-        </div>
-        <div class="table-wrap capability-table">
-          <table>
-            <thead>
-              <tr>
-                <th>分类</th>
-                <th>插件操作</th>
-                <th>功能</th>
-                <th>风险</th>
-                <th>权限</th>
-                <th>状态</th>
-              </tr>
-            </thead>
-            <tbody id="capability-rows"></tbody>
-          </table>
-        </div>
-        <p id="capability-count" class="table-caption"></p>
+        </details>
       </section>
 
       <div class="two-column">
@@ -133,7 +154,6 @@
         </section>
       </div>
 
-      <footer>此页面只执行只读状态查询，不提供任意 OneBot 调用或账号管理入口。</footer>
     </main>
     <script type="module" src="./app.js"></script>
   </body>

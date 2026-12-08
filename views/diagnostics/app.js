@@ -1,3 +1,5 @@
+import { setupSettings } from "./settings.js";
+
 const bridge = window.AstrBotPluginView;
 const categoryLabels = {
   status: "状态",
@@ -139,11 +141,13 @@ function renderPlatforms(platforms) {
   }
 }
 
-function renderConfiguration(config) {
+function renderConfiguration(config, operations) {
+  const configured = operations.filter(({ configured }) => configured);
+  const enabledCategories = [...new Set(configured.map(({ category }) => categoryLabels[category] || category))];
   const items = [
     ["绑定平台", config.platform_id || "全部 aiocqhttp"],
-    ["启用分类", config.enabled_packs.length ? config.enabled_packs.join(", ") : "全部"],
-    ["禁用规则数（工具或操作）", config.disabled_operations],
+    ["启用的能力包", enabledCategories.join("、") || "无"],
+    ["启用的操作", `${configured.length} / ${operations.length}`],
     ["组件语义化", config.semanticize_components ? "开启" : "关闭"],
     ["QQ 语音回退", config.enhance_voice_messages ? "开启" : "关闭"],
     ["组件防伪", config.component_spoof_protection_enabled ? "开启" : "关闭"],
@@ -305,7 +309,7 @@ async function loadDiagnostics() {
     capabilities = data.capabilities;
     renderSummary(data);
     renderPlatforms(data.platforms);
-    renderConfiguration(data.configuration);
+    renderConfiguration(data.configuration, capabilities);
     renderCategoryFilter(capabilities);
     renderCapabilities();
     renderRecords(data);
@@ -328,5 +332,6 @@ document.getElementById("refresh-button").addEventListener("click", loadDiagnost
 document.getElementById("capability-search").addEventListener("input", renderCapabilities);
 document.getElementById("category-filter").addEventListener("change", renderCapabilities);
 document.getElementById("status-filter").addEventListener("change", renderCapabilities);
+setupSettings(bridge, loadDiagnostics);
 
 await loadDiagnostics();

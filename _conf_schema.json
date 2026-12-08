@@ -79,6 +79,7 @@
       "max_semantic_chars": {
         "type": "int",
         "description": "单条消息追加的组件语义文本上限",
+        "hint": "限制追加到模型输入中的 QQ 组件说明长度。",
         "condition": {
           "semanticize_components": true
         },
@@ -98,6 +99,7 @@
           "enabled": {
             "type": "bool",
             "description": "启用 QQ 组件防伪验证",
+        "hint": "为真实 QQ 组件和平台事件生成验证标签，辅助模型识别伪造的用户输入。",
             "default": true
           },
           "persist_verification_in_history": {
@@ -365,21 +367,25 @@
       "allow_group_admin": {
         "type": "bool",
         "description": "允许当前群管理员操作当前群",
+        "hint": "允许当前群的 QQ 管理员在本群调用对应权限的管理操作。",
         "default": true
       },
       "allow_group_owner": {
         "type": "bool",
         "description": "允许当前群主操作当前群",
+        "hint": "允许当前群的 QQ 群主在本群调用对应权限的管理操作。",
         "default": true
       },
       "allow_cross_group": {
         "type": "bool",
         "description": "允许 AstrBot 管理员跨群操作",
+        "hint": "允许 AstrBot 管理员将其他群设为群工具的目标。",
         "default": true
       },
       "allow_cross_private": {
         "type": "bool",
         "description": "允许 AstrBot 管理员跨好友操作",
+        "hint": "允许 AstrBot 管理员将其他好友设为私聊工具的目标。",
         "default": true
       },
       "allow_cross_private_to_admin": {
@@ -398,6 +404,7 @@
       "enabled": {
         "type": "bool",
         "description": "收到好友申请、入群申请或群邀请时由模型通知管理员",
+        "hint": "开启后在指定管理员的 QQ 私聊中触发模型生成申请通知。",
         "default": false
       },
       "admin_user_ids": {
@@ -865,6 +872,7 @@
       "ttl_seconds": {
         "type": "int",
         "description": "确认有效期（秒）",
+        "hint": "从创建待确认操作开始计时，过期后需要重新发起操作。",
         "default": 120,
         "minimum": 30,
         "maximum": 300
@@ -894,11 +902,13 @@
       "enabled_types": {
         "type": "list",
         "description": "需要记录的 OneBot 事件类型；留空表示全部支持的类型",
+        "hint": "用事件类型筛选写入本地的申请记录，供查询和处理。",
         "default": []
       },
       "retention_days": {
         "type": "int",
         "description": "事件保留天数",
+        "hint": "超过保留期的事件记录会由插件定期清理。",
         "default": 15,
         "minimum": 1,
         "maximum": 365
@@ -913,6 +923,7 @@
       "retention_days": {
         "type": "int",
         "description": "审计保留天数",
+        "hint": "超过保留期的工具调用审计记录会由插件定期清理。",
         "default": 30,
         "minimum": 7,
         "maximum": 365
@@ -933,6 +944,7 @@
       "cache_ttl_seconds": {
         "type": "int",
         "description": "网页快照有效期（秒）",
+        "hint": "从页面读取成功开始计时，过期后需重新抓取网页。",
         "condition": {
           "enabled": true
         },
@@ -943,6 +955,7 @@
       "max_cached_pages": {
         "type": "int",
         "description": "最多缓存网页数",
+        "hint": "超过该数量时优先淘汰最早缓存的网页快照。",
         "condition": {
           "enabled": true
         },
@@ -953,6 +966,7 @@
       "max_cache_mb": {
         "type": "int",
         "description": "网页缓存上限（MiB）",
+        "hint": "限制所有网页快照合计占用的缓存内存。",
         "condition": {
           "enabled": true
         },
@@ -974,6 +988,7 @@
       "max_text_chars": {
         "type": "int",
         "description": "单页正文字符上限",
+        "hint": "提取后的正文超出上限时，网页阅读工具会报告失败。",
         "condition": {
           "enabled": true
         },
@@ -984,6 +999,7 @@
       "max_concurrent_requests": {
         "type": "int",
         "description": "网页抓取与解析并发上限",
+        "hint": "限制同时占用抓取或正文解析资源的网页任务数量。",
         "condition": {
           "enabled": true
         },
@@ -1001,6 +1017,7 @@
       "page_size": {
         "type": "int",
         "description": "默认页大小",
+        "hint": "分页工具未指定每页条数时使用此值。",
         "default": 20,
         "minimum": 1,
         "maximum": 100
@@ -1008,6 +1025,7 @@
       "max_page_size": {
         "type": "int",
         "description": "最大页大小",
+        "hint": "限制分页工具一次返回的最大条数。",
         "default": 100,
         "minimum": 1,
         "maximum": 200
@@ -1015,6 +1033,7 @@
       "max_output_chars": {
         "type": "int",
         "description": "最大工具输出字符数",
+        "hint": "限制插件向模型返回的单次工具结果长度。",
         "default": 12000,
         "minimum": 1000,
         "maximum": 50000
@@ -1022,6 +1041,7 @@
       "max_forward_nodes": {
         "type": "int",
         "description": "最大合并转发节点数",
+        "hint": "限制一次处理的合并转发消息节点数量。",
         "default": 30,
         "minimum": 1,
         "maximum": 100
@@ -1029,6 +1049,7 @@
       "max_forward_depth": {
         "type": "int",
         "description": "最大合并转发展开深度",
+        "hint": "限制嵌套合并转发消息的展开层数。",
         "default": 3,
         "minimum": 1,
         "maximum": 5
@@ -1036,6 +1057,7 @@
       "max_components": {
         "type": "int",
         "description": "单条消息最大组件数",
+        "hint": "限制插件处理一条 QQ 消息时检查的组件数量。",
         "default": 30,
         "minimum": 1,
         "maximum": 100
@@ -1050,11 +1072,13 @@
       "allowed_roots": {
         "type": "list",
         "description": "额外允许的绝对目录",
+        "hint": "加入插件可以读取的本地目录，路径必须已存在且为绝对路径。",
         "default": []
       },
       "max_file_size_mb": {
         "type": "int",
         "description": "本地文件上限（MiB）",
+        "hint": "限制插件处理的单个本地文件大小。",
         "default": 100,
         "minimum": 1,
         "maximum": 2048
@@ -1070,6 +1094,7 @@
       "temp_ttl_seconds": {
         "type": "int",
         "description": "插件临时文件生命周期（秒）",
+        "hint": "临时文件超过此时长后，可在下一次清理时删除。",
         "default": 21600,
         "minimum": 600,
         "maximum": 604800
@@ -1077,6 +1102,7 @@
       "cleanup_interval_seconds": {
         "type": "int",
         "description": "临时文件清理间隔（秒）",
+        "hint": "控制插件隔多久检查并删除过期文件。",
         "default": 600,
         "minimum": 60,
         "maximum": 86400
@@ -1091,21 +1117,25 @@
       "allowed_domains": {
         "type": "list",
         "description": "允许的域名；留空表示不额外限制公网域名",
+        "hint": "填写后，下载目标的域名须命中允许列表。",
         "default": []
       },
       "blocked_domains": {
         "type": "list",
         "description": "禁止的域名",
+        "hint": "拒绝从这些域名下载，禁止列表优先于允许列表。",
         "default": []
       },
       "allow_private_network": {
         "type": "bool",
         "description": "允许访问私网地址",
+        "hint": "开启后下载可访问私网地址。仅在需要读取受信任的内网资源时启用。",
         "default": false
       },
       "timeout_seconds": {
         "type": "int",
         "description": "下载总超时（秒）",
+        "hint": "限制一次网络下载的总等待时间。",
         "default": 30,
         "minimum": 3,
         "maximum": 180
@@ -1113,6 +1143,7 @@
       "max_download_size_mb": {
         "type": "int",
         "description": "下载上限（MiB）",
+        "hint": "限制单次下载响应的大小，网页阅读还受单页下载上限约束。",
         "default": 100,
         "minimum": 1,
         "maximum": 2048

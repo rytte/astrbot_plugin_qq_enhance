@@ -898,7 +898,7 @@ def test_astrbot_cleans_obsolete_fields_before_plugin_initialization(
         ],
     }
     assert plugin.config["network"]["allow_private_network"] is True
-    context.register_web_api.assert_called_once()
+    assert context.register_web_api.call_count == 2
 
 
 def test_plugin_import_does_not_prevalidate_persisted_config(tmp_path) -> None:

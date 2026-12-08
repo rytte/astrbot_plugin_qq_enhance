@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import yaml
+from astrbot.api import AstrBotConfig
 from astrbot.api.star import Context, StarTools
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.star_manager import PluginManager
@@ -91,12 +92,16 @@ def test_plugin_registers_read_only_diagnostics_api(tmp_path) -> None:
         runtime_factory.return_value.config = validate_config(None)
         plugin = QQEnhancePlugin(context)
 
-    context.register_web_api.assert_called_once()
-    route, handler, methods, description = context.register_web_api.call_args.args
+    diagnostics, settings = context.register_web_api.call_args_list
+    route, handler, methods, description = diagnostics.args
     assert route == f"/{PLUGIN_NAME}/diagnostics"
     assert handler.__self__ is plugin
     assert methods == ["GET"]
     assert "Read-only" in description
+    route, handler, methods, _ = settings.args
+    assert route == f"/{PLUGIN_NAME}/settings"
+    assert handler.__self__ is plugin
+    assert methods == ["GET", "POST"]
 
 
 @pytest.mark.asyncio
@@ -129,13 +134,81 @@ async def test_astrbot_discovers_and_serves_diagnostics_view(tmp_path, monkeypat
         assert "/views/diagnostics/" in page["content_path"]
         entry = await service.resolve_plugin_page_file(metadata, "diagnostics", "")
         assert entry.read_text(encoding="utf-8").count('src="./app.js"') == 1
-        [(route, handler, methods, _)] = context.registered_web_apis
+        (route, handler, methods, _), _ = context.registered_web_apis
         assert (route, methods) == (f"/{PLUGIN_NAME}/diagnostics", ["GET"])
         response = await handler()
         assert response.status_code == 200
         assert "capabilities" in json.loads(response.body)
     finally:
         await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_page_settings_validate_save_and_reload(tmp_path, monkeypatch):
+    schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    config_path = tmp_path / "config.json"
+    config = AstrBotConfig(config_path=str(config_path), schema=schema)
+    manager = SimpleNamespace(reload=AsyncMock(return_value=(True, None)))
+    metadata = SimpleNamespace()
+    context = SimpleNamespace(
+        register_web_api=Mock(),
+        get_registered_star=lambda name: metadata,
+        _star_manager=manager,
+    )
+    monkeypatch.setattr(StarTools, "get_data_dir", lambda _name: tmp_path)
+    plugin = QQEnhancePlugin(context, config)
+    metadata.star_cls = plugin
+    web_request = SimpleNamespace(method="GET", json=AsyncMock())
+    monkeypatch.setattr("astrbot_plugin_qq_enhance.main.request", web_request)
+
+    response = await plugin.page_settings()
+    assert response.status_code == 200
+    settings = json.loads(response.body)
+    assert settings["schema"] == schema
+    assert settings["config"] == plugin.config
+    assert {item["id"] for item in settings["operations"]} == {
+        spec.operation_id for spec in OPERATIONS
+    }
+    assert all(
+        item["confirmable"] == (item["pack"] != "web")
+        for item in settings["operations"]
+    )
+
+    web_request.method = "POST"
+    web_request.json.return_value = {
+        "config": settings["config"],
+        "revision": settings["revision"],
+    }
+    settings["config"]["web_reader"]["enabled"] = False
+    settings["config"]["request_notifications"]["enabled"] = True
+    response = await plugin.page_settings()
+    assert response.status_code == 400
+    assert json.loads(response.body)["message"].endswith("admin_user_ids")
+    assert config["web_reader"]["enabled"] is True
+    manager.reload.assert_not_called()
+
+    settings["config"]["request_notifications"]["admin_user_ids"] = ["10001"]
+    settings["config"]["toolsets"] = {
+        "enabled_packs": ["media"],
+        "disabled_operations": ["qq_media.ocr"],
+    }
+    settings["config"]["confirmation"]["operations"] = ["qq_group_manage.leave"]
+    response = await plugin.page_settings()
+    assert response.status_code == 200
+    assert json.loads(response.body)["applied"] is True
+    persisted = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    assert persisted["web_reader"]["enabled"] is False
+    assert persisted["request_notifications"]["admin_user_ids"] == ["10001"]
+    assert persisted["toolsets"]["enabled_packs"] == ["media"]
+    assert persisted["toolsets"]["disabled_operations"] == ["qq_media.ocr"]
+    assert persisted["confirmation"]["operations"] == ["qq_group_manage.leave"]
+    assert persisted["toolsets"]["dialogue_prompt"] is None
+    manager.reload.assert_awaited_once_with(PLUGIN_NAME)
+
+    response = await plugin.page_settings()
+    assert response.status_code == 409
+    manager.reload.assert_awaited_once()
 
 
 @pytest.mark.asyncio

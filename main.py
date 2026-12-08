@@ -20,7 +20,7 @@ from astrbot.api.message_components import At, Plain, Record, Reply
 from astrbot.api.platform import MessageSession, MessageType
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.api.web import json_response
+from astrbot.api.web import error_response, json_response, request
 from astrbot.core.agent.message import dump_messages
 from astrbot.core.utils.session_lock import session_lock_manager
 
@@ -254,6 +254,8 @@ class QQEnhancePlugin(Star):
     ) -> None:
         super().__init__(context)
         self.config = validate_config(dict(config or {}))
+        self._saved_config = config if isinstance(config, AstrBotConfig) else None
+        self._applying_config = False
         if isinstance(config, AstrBotConfig):
             config_migrated = False
             legacy_dialogue_keys = ("inject_dialogue_prompt", "dialogue_prompt")
@@ -313,6 +315,97 @@ class QQEnhancePlugin(Star):
             ["GET"],
             "Read-only QQ extension status and diagnostics",
         )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/settings",
+            self.page_settings,
+            ["GET", "POST"],
+            "Read and update QQ extension settings",
+        )
+
+    async def page_settings(self):
+        """Serve the installed schema and apply validated Dashboard edits."""
+        config = self._saved_config
+        if config is None or not config.schema:
+            return error_response("AstrBot 尚未加载插件配置", status_code=503)
+
+        if request.method == "GET":
+            return json_response(
+                {
+                    "schema": config.schema,
+                    "config": validate_config(dict(config)),
+                    "revision": self._config_revision(config),
+                    "operations": [
+                        {
+                            "id": spec.operation_id,
+                            "tool": spec.tool,
+                            "pack": spec.category,
+                            "name": spec.display_name,
+                            "confirmable": spec.category != "web",
+                        }
+                        for spec in OPERATIONS
+                    ],
+                }
+            )
+
+        payload = await request.json()
+        metadata = self.context.get_registered_star(PLUGIN_NAME)
+        manager = self.context._star_manager
+        if self._applying_config or metadata is None or metadata.star_cls is not self:
+            return error_response("插件正在重载，请稍后重试", status_code=409)
+        if manager is None:
+            return error_response("AstrBot 插件管理器不可用", status_code=503)
+        if not isinstance(payload, dict) or not isinstance(payload.get("config"), dict):
+            return error_response("提交的配置必须是对象")
+        if payload.get("revision") != self._config_revision(config):
+            return error_response(
+                "配置已在其他页面修改，请读取已保存配置后再编辑", status_code=409
+            )
+
+        try:
+            updated = validate_config(payload["config"])
+        except ValueError as exc:
+            return error_response(str(exc))
+
+        self._applying_config = True
+        try:
+            # AstrBot preserves legacy schema fields alongside the active settings.
+            replacement = {
+                group: {**config.get(group, {}), **values}
+                for group, values in updated.items()
+            }
+            before = deepcopy(dict(config))
+            try:
+                config.save_config(replacement)
+            except OSError:
+                config.clear()
+                config.update(before)
+                logger.exception("Could not save QQ extension settings")
+                return error_response("写入配置失败，请查看 AstrBot 日志", status_code=500)
+
+            try:
+                applied, reason = await manager.reload(PLUGIN_NAME)
+            except Exception:
+                applied, reason = False, None
+                logger.exception("Could not reload QQ extension after saving settings")
+            return json_response(
+                {
+                    "config": updated,
+                    "revision": self._config_revision(config),
+                    "applied": applied,
+                    "message": (
+                        "配置已保存并生效"
+                        if applied
+                        else f"配置已保存，插件重载失败：{reason or '请查看 AstrBot 日志'}"
+                    ),
+                }
+            )
+        finally:
+            self._applying_config = False
+
+    @staticmethod
+    def _config_revision(config: dict) -> str:
+        snapshot = json.dumps(config, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
 
     async def initialize(self) -> None:
         """Initialize persistence, tool schemas, and lifecycle cleanup."""
