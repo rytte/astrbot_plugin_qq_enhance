@@ -24,9 +24,7 @@ const permissionLabels = {
 };
 const disabledReasonLabels = {
   pack_not_enabled: "分类未启用",
-  disabled_by_config: "配置已禁用",
   web_reader_disabled: "网页阅读已关闭",
-  provider_unsupported: "上游不支持",
 };
 const auditResultLabels = {
   ok: "成功",
@@ -44,6 +42,16 @@ const auditResultLabels = {
 };
 
 let capabilities = [];
+let operationRevision = null;
+let draftRevision = null;
+let loadingDiagnostics = false;
+let savingCapabilities = false;
+const capabilityChanges = new Map();
+const capabilitySave = document.getElementById("capability-save");
+const capabilityDiscard = document.getElementById("capability-discard");
+const capabilityDraftCount = document.getElementById("capability-draft-count");
+const capabilityEditStatus = document.getElementById("capability-edit-status");
+const refreshButton = document.getElementById("refresh-button");
 
 function text(value, fallback = "—") {
   if (value === null || value === undefined || value === "") return fallback;
@@ -173,6 +181,83 @@ function renderConfiguration(config) {
   }
 }
 
+function canEditCapabilities() {
+  return Boolean(operationRevision) && !loadingDiagnostics && !savingCapabilities
+    && (!capabilityChanges.size || draftRevision === operationRevision);
+}
+
+function showCapabilityStatus(message, error = false) {
+  capabilityEditStatus.textContent = message;
+  capabilityEditStatus.className = error ? "capability-edit-error" : "muted";
+  capabilityEditStatus.hidden = !message;
+}
+
+function updateCapabilityActions() {
+  const count = capabilityChanges.size;
+  capabilitySave.disabled = !count || !canEditCapabilities();
+  capabilitySave.textContent = savingCapabilities ? "正在应用…" : "保存并应用";
+  capabilityDiscard.disabled = !count || savingCapabilities || loadingDiagnostics;
+  capabilityDraftCount.hidden = !count;
+  capabilityDraftCount.textContent = count ? `${count} 项待保存` : "";
+  refreshButton.disabled = savingCapabilities || loadingDiagnostics;
+}
+
+function capabilitySwitch(item, field, label, checked, unavailable) {
+  if (checked === null) {
+    const placeholder = document.createElement("span");
+    placeholder.className = "muted";
+    placeholder.textContent = "不适用";
+    return placeholder;
+  }
+
+  const control = document.createElement("span");
+  control.className = "capability-control";
+  if (unavailable) control.title = unavailable;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "capability-switch";
+  button.setAttribute("role", "switch");
+  button.setAttribute("aria-label", `${item.display_name} · ${label}`);
+  button.disabled = !canEditCapabilities() || Boolean(unavailable);
+
+  const pending = document.createElement("span");
+  pending.className = "capability-change";
+  pending.textContent = "待保存";
+  pending.title = `当前生效为${checked ? "开启" : "关闭"}`;
+  let selected = capabilityChanges.get(item.operation_id)?.[field] ?? checked;
+  function updateSwitch() {
+    button.setAttribute("aria-checked", String(selected));
+    button.textContent = selected ? "开启" : "关闭";
+    pending.hidden = selected === checked;
+  }
+
+  button.addEventListener("click", () => {
+    selected = !selected;
+    if (!capabilityChanges.size) draftRevision = operationRevision;
+    const switches = capabilityChanges.get(item.operation_id) || {};
+    if (selected === checked) delete switches[field];
+    else switches[field] = selected;
+    if (Object.keys(switches).length) capabilityChanges.set(item.operation_id, switches);
+    else capabilityChanges.delete(item.operation_id);
+    updateSwitch();
+    showCapabilityStatus("");
+    updateCapabilityActions();
+  });
+  updateSwitch();
+  control.append(button, pending);
+  return control;
+}
+
+function unsupportedNotice(item) {
+  const state = document.createElement("span");
+  state.className = "capability-note capability-unsupported";
+  state.textContent = "上游不支持";
+  state.title = item.platforms.map((platform) =>
+    `${platform.platform_id}: ${platform.supported === true ? "支持" : platform.supported === false ? "不支持" : "待验证"}${platform.reason ? `；${platform.reason}` : ""}${platform.limitations.length ? `；${platform.limitations.join("；")}` : ""}`
+  ).join("；");
+  return state;
+}
+
 function renderCapabilities() {
   const query = document.getElementById("capability-search").value.trim().toLowerCase();
   const category = document.getElementById("category-filter").value;
@@ -199,31 +284,38 @@ function renderCapabilities() {
     riskCell.append(makeBadge(riskLabels[item.risk] || item.risk, riskTone));
     row.append(riskCell);
     appendCell(row, permissionLabels[item.permission] || item.permission);
-    const stateCell = document.createElement("td");
-    stateCell.append(
-      makeBadge(
-        item.configured ? "配置已启用" : disabledReasonLabels[item.disabled_reason] || "配置已禁用",
-        item.configured ? "success" : "danger",
-      ),
+    const modelCell = document.createElement("td");
+    const model = document.createElement("div");
+    model.className = "capability-model";
+    const webReaderDisabled = item.disabled_reason === "web_reader_disabled"
+      ? "请先在 AstrBot 插件设置中启用网页阅读" : "";
+    model.append(
+      capabilitySwitch(item, "model_enabled", "状态", item.configured, webReaderDisabled),
     );
-    const supportBadge = makeBadge(
-      item.supported === true ? "上游支持" : item.supported === false ? "上游不支持" : "上游待验证",
-      item.supported === true ? "success" : item.supported === false ? "danger" : "warning",
+    if (item.supported === false) model.append(unsupportedNotice(item));
+    const disabledReason = disabledReasonLabels[item.disabled_reason];
+    if (disabledReason) {
+      const reason = document.createElement("span");
+      reason.className = "capability-note muted";
+      reason.textContent = disabledReason;
+      model.append(reason);
+    }
+    modelCell.append(model);
+    const confirmationCell = document.createElement("td");
+    confirmationCell.append(
+      capabilitySwitch(item, "confirmation_required", "二次确认", item.confirmation_required),
     );
-    supportBadge.title = item.platforms.map((platform) =>
-      `${platform.platform_id}: ${platform.supported === true ? "支持" : platform.supported === false ? "不支持" : "待验证"}${platform.reason ? `；${platform.reason}` : ""}${platform.limitations.length ? `；${platform.limitations.join("；")}` : ""}`
-    ).join("；");
-    stateCell.append(" ", supportBadge);
-    row.append(stateCell);
+    row.append(modelCell, confirmationCell);
     body.append(row);
   }
   if (!filtered.length) {
     const row = document.createElement("tr");
     const cell = appendCell(row, "没有符合筛选条件的操作");
-    cell.colSpan = 6;
+    cell.colSpan = 7;
     body.append(row);
   }
   document.getElementById("capability-count").textContent = `显示 ${filtered.length} / ${capabilities.length} 项操作`;
+  updateCapabilityActions();
 }
 
 function renderRecords(data) {
@@ -291,11 +383,11 @@ function renderCategoryFilter(items) {
 }
 
 async function loadDiagnostics() {
-  const button = document.getElementById("refresh-button");
   const notice = document.getElementById("notice");
-  button.disabled = true;
-  button.textContent = "加载中";
+  loadingDiagnostics = true;
+  refreshButton.textContent = "加载中";
   notice.hidden = true;
+  renderCapabilities();
   try {
     if (!bridge) {
       throw new Error("AstrBot 未初始化插件视图");
@@ -303,11 +395,14 @@ async function loadDiagnostics() {
     await bridge.ready();
     const data = await bridge.apiGet("diagnostics");
     capabilities = data.capabilities;
+    operationRevision = data.operation_settings_revision ?? null;
+    if (capabilityChanges.size && draftRevision !== operationRevision) {
+      showCapabilityStatus("能力配置已变更，请撤销未保存的修改后重新编辑。", true);
+    }
     renderSummary(data);
     renderPlatforms(data.platforms);
     renderConfiguration(data.configuration);
     renderCategoryFilter(capabilities);
-    renderCapabilities();
     renderRecords(data);
     if (data.warnings.length) {
       notice.className = "notice";
@@ -315,16 +410,46 @@ async function loadDiagnostics() {
       notice.hidden = false;
     }
   } catch (error) {
+    operationRevision = null;
     notice.className = "notice error";
     notice.textContent = `加载诊断数据失败：${error instanceof Error ? error.message : String(error)}`;
     notice.hidden = false;
   } finally {
-    button.disabled = false;
-    button.textContent = "刷新";
+    loadingDiagnostics = false;
+    refreshButton.textContent = "刷新";
+    renderCapabilities();
   }
 }
 
-document.getElementById("refresh-button").addEventListener("click", loadDiagnostics);
+async function saveCapabilities() {
+  if (!canEditCapabilities() || !capabilityChanges.size) return;
+  savingCapabilities = true;
+  showCapabilityStatus("正在保存并重载插件…");
+  renderCapabilities();
+  try {
+    const result = await bridge.apiPost("operation-settings", {
+      revision: draftRevision,
+      changes: Object.fromEntries(capabilityChanges),
+    });
+    capabilityChanges.clear();
+    operationRevision = null;
+    showCapabilityStatus(result.message, !result.applied);
+    if (result.applied) await loadDiagnostics();
+  } catch (error) {
+    showCapabilityStatus(`保存能力配置失败：${error instanceof Error ? error.message : String(error)}`, true);
+  } finally {
+    savingCapabilities = false;
+    renderCapabilities();
+  }
+}
+
+refreshButton.addEventListener("click", loadDiagnostics);
+capabilitySave.addEventListener("click", saveCapabilities);
+capabilityDiscard.addEventListener("click", () => {
+  capabilityChanges.clear();
+  showCapabilityStatus("");
+  renderCapabilities();
+});
 document.getElementById("capability-search").addEventListener("input", renderCapabilities);
 document.getElementById("category-filter").addEventListener("change", renderCapabilities);
 document.getElementById("status-filter").addEventListener("change", renderCapabilities);

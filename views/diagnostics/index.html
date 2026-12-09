@@ -84,7 +84,7 @@
               <select id="category-filter"><option value="">全部分类</option></select>
             </label>
             <label>
-              <span>状态</span>
+              <span>生效状态</span>
               <select id="status-filter">
                 <option value="">全部状态</option>
                 <option value="enabled">已启用</option>
@@ -102,13 +102,24 @@
                 <th>功能</th>
                 <th>风险</th>
                 <th>权限</th>
-                <th>状态</th>
+                <th scope="col">状态</th>
+                <th scope="col">二次确认</th>
               </tr>
             </thead>
             <tbody id="capability-rows"></tbody>
           </table>
         </div>
-        <p id="capability-count" class="table-caption"></p>
+        <div class="capability-footer">
+          <div class="capability-footer-summary">
+            <span id="capability-count" class="muted"></span>
+            <span id="capability-draft-count" hidden></span>
+          </div>
+          <div class="capability-actions">
+            <button id="capability-discard" type="button" disabled>撤销修改</button>
+            <button id="capability-save" type="button" disabled>保存并应用</button>
+          </div>
+          <p id="capability-edit-status" class="muted" role="status" hidden></p>
+        </div>
       </section>
 
       <div class="two-column">

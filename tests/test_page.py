@@ -7,11 +7,13 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import yaml
+from astrbot.api import AstrBotConfig
 from astrbot.api.star import Context, StarTools
 from astrbot.core.provider.register import llm_tools
 from astrbot.core.star.star_manager import PluginManager
 from astrbot.dashboard.services.plugin_page_service import PluginPageService
 
+from astrbot_plugin_qq_enhance.capabilities import operation_availability
 from astrbot_plugin_qq_enhance.catalog import OPERATIONS, TOOL_OPERATIONS
 from astrbot_plugin_qq_enhance.errors import QQToolError
 from astrbot_plugin_qq_enhance.main import (
@@ -91,12 +93,16 @@ def test_plugin_registers_read_only_diagnostics_api(tmp_path) -> None:
         runtime_factory.return_value.config = validate_config(None)
         plugin = QQEnhancePlugin(context)
 
-    context.register_web_api.assert_called_once()
-    route, handler, methods, description = context.register_web_api.call_args.args
+    diagnostics, settings = context.register_web_api.call_args_list
+    route, handler, methods, description = diagnostics.args
     assert route == f"/{PLUGIN_NAME}/diagnostics"
     assert handler.__self__ is plugin
     assert methods == ["GET"]
     assert "Read-only" in description
+    route, handler, methods, _ = settings.args
+    assert route == f"/{PLUGIN_NAME}/operation-settings"
+    assert handler.__self__ is plugin
+    assert methods == ["POST"]
 
 
 @pytest.mark.asyncio
@@ -129,13 +135,181 @@ async def test_astrbot_discovers_and_serves_diagnostics_view(tmp_path, monkeypat
         assert "/views/diagnostics/" in page["content_path"]
         entry = await service.resolve_plugin_page_file(metadata, "diagnostics", "")
         assert entry.read_text(encoding="utf-8").count('src="./app.js"') == 1
-        [(route, handler, methods, _)] = context.registered_web_apis
+        (route, handler, methods, _), _settings = context.registered_web_apis
         assert (route, methods) == (f"/{PLUGIN_NAME}/diagnostics", ["GET"])
         response = await handler()
         assert response.status_code == 200
         assert "capabilities" in json.loads(response.body)
     finally:
         await plugin.terminate()
+
+
+@pytest.fixture
+def operation_settings_page(tmp_path, monkeypatch):
+    schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    path = tmp_path / "config.json"
+
+    def read_config():
+        return AstrBotConfig(config_path=str(path), schema=schema)
+
+    metadata = SimpleNamespace(config=read_config())
+    metadata.config.save_config(
+        {
+            "toolsets": {
+                **metadata.config["toolsets"],
+                "enabled_packs": ["status"],
+                "disabled_operations": ["qq_status", "qq_group_manage"],
+            },
+            "web_reader": {**metadata.config["web_reader"], "enabled": False},
+        }
+    )
+    context = SimpleNamespace(
+        register_web_api=Mock(),
+        get_registered_star=lambda name: metadata if name == PLUGIN_NAME else None,
+    )
+    web_request = SimpleNamespace(json=AsyncMock())
+    monkeypatch.setattr("astrbot_plugin_qq_enhance.main.request", web_request)
+    monkeypatch.setattr(StarTools, "get_data_dir", lambda _name: tmp_path)
+
+    async def reload(name):
+        assert name == PLUGIN_NAME
+        metadata.config = read_config()
+        metadata.star_cls = QQEnhancePlugin(context, metadata.config)
+        return True, None
+
+    context._star_manager = SimpleNamespace(reload=AsyncMock(side_effect=reload))
+    metadata.star_cls = QQEnhancePlugin(context, metadata.config)
+    return metadata, context._star_manager.reload, web_request, path
+
+
+@pytest.mark.asyncio
+async def test_operation_switches_save_only_edited_rows(operation_settings_page):
+    metadata, reload, web_request, path = operation_settings_page
+    plugin = metadata.star_cls
+    plugin.storage = SimpleNamespace(
+        list_audit=AsyncMock(return_value=[]),
+        list_live_pending=AsyncMock(return_value=[]),
+    )
+    diagnostics = json.loads((await plugin.page_diagnostics()).body)
+    rows = {row["operation_id"]: row for row in diagnostics["capabilities"]}
+    assert rows["qq_group_manage.leave"]["confirmation_required"] is True
+    assert rows["qq_status.login"]["confirmation_required"] is False
+    assert rows["read_url.read"]["confirmation_required"] is None
+    assert rows["read_url.read"]["disabled_reason"] == "web_reader_disabled"
+
+    metadata.config.save_config(
+        {"permissions": {**metadata.config["permissions"], "allow_cross_group": False}}
+    )
+    web_request.json.return_value = {
+        "revision": diagnostics["operation_settings_revision"],
+        "changes": {
+            "qq_group_manage.name": {"model_enabled": True},
+            "qq_group_manage.leave": {"confirmation_required": False},
+            "qq_status.login": {"model_enabled": True, "confirmation_required": True},
+        },
+    }
+    response = await plugin.save_operation_settings()
+    assert response.status_code == 200
+    assert json.loads(response.body)["applied"] is True
+    reload.assert_awaited_once_with(PLUGIN_NAME)
+
+    raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    config = validate_config(raw)
+    assert {
+        spec.operation_id
+        for spec in OPERATIONS
+        if operation_availability(config, spec).configured
+    } == {"qq_group_manage.name", "qq_status.login"}
+    assert config["permissions"]["allow_cross_group"] is False
+    assert raw["toolsets"]["dialogue_prompt"] is None
+    expected_confirmations = [
+        item
+        for item in plugin.config["confirmation"]["operations"]
+        if item != "qq_group_manage.leave"
+    ]
+    assert config["confirmation"]["operations"] == expected_confirmations + ["qq_status.login"]
+
+    web_request.json.return_value = {
+        "revision": metadata.star_cls._editable_operation_revision(),
+        "changes": {"qq_status.login": {"model_enabled": False}},
+    }
+    response = await metadata.star_cls.save_operation_settings()
+    assert response.status_code == 200
+    assert "qq_status.login" in metadata.star_cls.config["confirmation"]["operations"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edits",
+    [
+        {"read_url.read": {"confirmation_required": True}},
+        {"read_url.read": {"model_enabled": True}},
+        {"qq_status.login": {"model_enabled": 1}},
+        {"qq_status.login": {"model_enabled": True, "other_setting": False}},
+        {"qq_unknown.operation": {"model_enabled": True}},
+    ],
+)
+async def test_operation_switches_reject_invalid_edits(operation_settings_page, edits):
+    metadata, reload, web_request, path = operation_settings_page
+    before = path.read_bytes()
+    plugin = metadata.star_cls
+    web_request.json.return_value = {
+        "revision": plugin._editable_operation_revision(),
+        "changes": {"qq_group_manage.name": {"model_enabled": True}, **edits},
+    }
+    response = await plugin.save_operation_settings()
+    assert response.status_code == 400
+    assert path.read_bytes() == before
+    reload.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_operation_switches_reject_stale_revision_after_concurrent_save(
+    operation_settings_page,
+):
+    metadata, reload, web_request, _path = operation_settings_page
+    plugin = metadata.star_cls
+    revision = plugin._editable_operation_revision()
+    reload_plugin = reload.side_effect
+
+    async def reload_after_external_save(name):
+        confirmation = metadata.config["confirmation"]
+        metadata.config.save_config(
+            {"confirmation": {**confirmation, "operations": ["qq_group_manage.leave"]}}
+        )
+        return await reload_plugin(name)
+
+    reload.side_effect = reload_after_external_save
+    web_request.json.return_value = {
+        "revision": revision,
+        "changes": {"qq_status.login": {"model_enabled": True}},
+    }
+    assert (await plugin.save_operation_settings()).status_code == 409
+    assert metadata.star_cls.config["confirmation"]["operations"] == ["qq_group_manage.leave"]
+    assert (await metadata.star_cls.save_operation_settings()).status_code == 409
+    reload.assert_awaited_once_with(PLUGIN_NAME)
+
+
+@pytest.mark.asyncio
+async def test_operation_settings_report_reload_failure(operation_settings_page):
+    metadata, reload, web_request, path = operation_settings_page
+    reload.side_effect = None
+    reload.return_value = (False, "重载测试失败")
+    plugin = metadata.star_cls
+    web_request.json.return_value = {
+        "revision": plugin._editable_operation_revision(),
+        "changes": {"qq_status.login": {"confirmation_required": True}},
+    }
+    response = await plugin.save_operation_settings()
+    assert response.status_code == 200
+    result = json.loads(response.body)
+    assert result["applied"] is False
+    assert "重载测试失败" in result["message"]
+    assert plugin._editable_operation_revision() is None
+    persisted = json.loads(path.read_text(encoding="utf-8-sig"))
+    assert "qq_status.login" in persisted["confirmation"]["operations"]
+    assert "qq_status.login" not in plugin.config["confirmation"]["operations"]
 
 
 @pytest.mark.asyncio

@@ -20,13 +20,13 @@ from astrbot.api.message_components import At, Plain, Record, Reply
 from astrbot.api.platform import MessageSession, MessageType
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.api.web import json_response
+from astrbot.api.web import error_response, json_response, request
 from astrbot.core.agent.message import dump_messages
 from astrbot.core.utils.session_lock import session_lock_manager
 
 from .astrbot_session import PLUGIN_NAME, llm_enabled, plugin_enabled, uses_local_agent
 
-from .capabilities import operation_availability
+from .capabilities import operation_availability, update_operation_switches
 from .config_migration import migrate_installed_config
 from .catalog import (
     OPERATION_MAP,
@@ -254,6 +254,8 @@ class QQEnhancePlugin(Star):
     ) -> None:
         super().__init__(context)
         self.config = validate_config(dict(config or {}))
+        self._stored_config = config if isinstance(config, AstrBotConfig) else None
+        self._saving_operation_switches = False
         if isinstance(config, AstrBotConfig):
             config_migrated = False
             legacy_dialogue_keys = ("inject_dialogue_prompt", "dialogue_prompt")
@@ -313,6 +315,111 @@ class QQEnhancePlugin(Star):
             ["GET"],
             "Read-only QQ extension status and diagnostics",
         )
+        context.register_web_api(
+            f"/{PLUGIN_NAME}/operation-settings",
+            self.save_operation_settings,
+            ["POST"],
+            "Update QQ model operation and confirmation switches",
+        )
+
+    @staticmethod
+    def _operation_settings_revision(config: dict) -> str:
+        settings = (
+            config["toolsets"],
+            config["confirmation"]["operations"],
+            config["web_reader"]["enabled"],
+        )
+        snapshot = json.dumps(settings, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(snapshot).hexdigest()
+
+    def _editable_operation_revision(self) -> str | None:
+        stored = getattr(self, "_stored_config", None)
+        if stored is None or getattr(self.context, "_star_manager", None) is None:
+            return None
+        try:
+            persisted = validate_config(dict(stored))
+        except ValueError:
+            return None
+        revision = self._operation_settings_revision(self.config)
+        if revision == self._operation_settings_revision(persisted):
+            return revision
+        return None
+
+    async def save_operation_settings(self):
+        """Persist the edited operation switches and reload via AstrBot."""
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            return error_response("提交内容必须是对象")
+        stored = self._stored_config
+        manager = getattr(self.context, "_star_manager", None)
+        if stored is None or manager is None:
+            return error_response("AstrBot 插件配置当前不可写", status_code=503)
+        metadata = self.context.get_registered_star(PLUGIN_NAME)
+        if (
+            self._saving_operation_switches
+            or metadata is None
+            or metadata.star_cls is not self
+        ):
+            return error_response("插件正在重载，请刷新后重试", status_code=409)
+
+        conflict = "能力配置已变更，请刷新后重新编辑"
+        try:
+            current = validate_config(dict(stored))
+        except ValueError:
+            return error_response("请先在 AstrBot 插件设置中修正配置", status_code=409)
+        revision = self._operation_settings_revision(current)
+        if (
+            payload.get("revision") != revision
+            or revision != self._operation_settings_revision(self.config)
+        ):
+            return error_response(conflict, status_code=409)
+        try:
+            update_operation_switches(current, payload.get("changes"))
+        except ValueError as exc:
+            return error_response(str(exc))
+        expected_revision = self._operation_settings_revision(current)
+        if expected_revision == revision:
+            return json_response({"applied": True, "message": "能力配置未变化"})
+
+        self._saving_operation_switches = True
+        try:
+            before = dict(stored)
+            changes = {
+                group: {**stored.get(group, {}), **current[group]}
+                for group in ("toolsets", "confirmation")
+            }
+            try:
+                stored.save_config(changes)
+            except OSError:
+                stored.clear()
+                stored.update(before)
+                logger.exception("Could not save QQ operation settings")
+                return error_response("写入配置失败，请查看 AstrBot 日志", status_code=500)
+
+            try:
+                applied, reason = await manager.reload(PLUGIN_NAME)
+            except Exception:
+                applied, reason = False, None
+                logger.exception(
+                    "Could not reload QQ Enhance after saving operation settings"
+                )
+            if not applied:
+                return json_response(
+                    {
+                        "applied": False,
+                        "message": f"配置已保存，插件重载失败：{reason or '请查看 AstrBot 日志'}",
+                    }
+                )
+            active = self.context.get_registered_star(PLUGIN_NAME)
+            plugin = active.star_cls if active else None
+            if (
+                plugin is None
+                or plugin._editable_operation_revision() != expected_revision
+            ):
+                return error_response(conflict, status_code=409)
+            return json_response({"applied": True, "message": "能力配置已保存并生效"})
+        finally:
+            self._saving_operation_switches = False
 
     async def initialize(self) -> None:
         """Initialize persistence, tool schemas, and lifecycle cleanup."""
@@ -732,6 +839,11 @@ class QQEnhancePlugin(Star):
                     "permission": spec.permission,
                     "contexts": list(spec.contexts),
                     "configured": configured.configured,
+                    "confirmation_required": (
+                        spec.operation_id in self.config["confirmation"]["operations"]
+                        if spec.category != "web"
+                        else None
+                    ),
                     "supported": supported,
                     "platforms": support_by_platform,
                     "enabled": enabled,
@@ -862,6 +974,7 @@ class QQEnhancePlugin(Star):
                     ),
                 },
                 "capabilities": capabilities,
+                "operation_settings_revision": self._editable_operation_revision(),
                 "audits": audits,
                 "pending_confirmations": pending_confirmations,
                 "warnings": warnings,
